@@ -1,2 +1,12 @@
-/.idea/
-/.env
+.env
+.venv/
+__pycache__/
+.idea/
+*.pyc
+.ipynb_checkpoints/
+data/*.csv
+data/*.json
+!data/.gitkeep
+.scratch/
+.uv-cache/
+.ruff_cache/

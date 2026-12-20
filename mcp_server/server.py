@@ -1,18 +1,16 @@
 """MCP-сервер для API SuperJob (api.superjob.ru/2.0/vacancies/).
 
-Требует ключ SUPERJOB_SECRET_KEY
+Требует ключ SUPERJOB_SECRET_KEY (переменная окружения, файл .env).
 """
+
 import asyncio
 import logging
 import os
 import statistics
 import time
-from typing import Any, Optional
-from collections import OrderedDict
 import uuid
-from dotenv import load_dotenv
-load_dotenv()
-SUPERJOB_KEY = os.getenv("SUPERJOB_SECRET_KEY")
+from collections import OrderedDict
+from typing import Any, Optional
 
 import aiohttp
 from mcp.server.fastmcp import FastMCP
@@ -23,32 +21,21 @@ BASE_URL = "https://api.superjob.ru/2.0/vacancies/"
 CATALOGUES_URL = "https://api.superjob.ru/2.0/catalogues/"
 RATE_LIMIT_PER_MIN = 120
 REQUEST_TIMEOUT = 30
-HTTP_CACHE_TTL_SEC = 600       # кэш HTTP-ответов
-SEARCH_TTL_SEC = 1800          # кэш выборок (search_id) — 30 минут
+SEARCH_TTL_SEC = 1800
 MAX_CACHED_SEARCHES = 100
 
-mcp = FastMCP("superjob", host="0.0.0.0", port=8801, stateless_http=True)
+mcp_server_host = os.environ.get("MCP_SERVER_HOST", "0.0.0.0")
+mcp_server_port = int(os.environ.get("MCP_SERVER_PORT", "8801"))
 
-
-# ── HTTP TTL-кэш ─────────────────────────────────────────────────────
-_http_cache: dict[tuple, tuple[float, Any]] = {}
-
-
-def _http_cache_get(key: tuple) -> Any | None:
-    item = _http_cache.get(key)
-    if item and time.monotonic() - item[0] < HTTP_CACHE_TTL_SEC:
-        return item[1]
-    return None
-
-
-def _http_cache_set(key: tuple, value: Any) -> None:
-    _http_cache[key] = (time.monotonic(), value)
-
+mcp = FastMCP(
+    "superjob", host=mcp_server_host, port=mcp_server_port, stateless_http=True
+)
 
 _searches: "OrderedDict[str, dict]" = OrderedDict()
 
 
 def _search_get(search_id: str) -> dict:
+    """Достать сохранённую выборку по search_id (с проверкой TTL и LRU-порядка)."""
     entry = _searches.get(search_id)
     if not entry:
         raise RuntimeError(
@@ -65,6 +52,7 @@ def _search_get(search_id: str) -> dict:
 
 
 def _search_put(vacancies: list[dict], params: dict) -> str:
+    """Сохранить выборку и вернуть её search_id (вытесняет самые старые)."""
     search_id = uuid.uuid4().hex[:12]
     _searches[search_id] = {
         "vacancies": vacancies,
@@ -76,12 +64,12 @@ def _search_put(vacancies: list[dict], params: dict) -> str:
     return search_id
 
 
-# ── rate limit ───────────────────────────────────────────────────────
 _sem = asyncio.Semaphore(1)
 _last_request_at = 0.0
 
 
 async def _throttle() -> None:
+    """Ограничить частоту обращений к API (RATE_LIMIT_PER_MIN)."""
     global _last_request_at
     async with _sem:
         min_interval = 60.0 / RATE_LIMIT_PER_MIN
@@ -92,23 +80,24 @@ async def _throttle() -> None:
         _last_request_at = time.monotonic()
 
 
-async def _request(params: dict[str, Any], url: str = BASE_URL):
-    api_key = SUPERJOB_KEY
+async def _request(params: dict[str, Any], url: str = BASE_URL) -> dict:
+    """Выполнить GET-запрос к API SuperJob с ретраями.
+
+    Args:
+        params: query-параметры запроса.
+        url: эндпоинт (вакансии или справочник категорий).
+
+    Returns:
+        JSON-ответ API.
+
+    Raises:
+        RuntimeError: если ключ не задан, API ответил 403/429 или запрос не удался.
+    """
+    api_key = os.environ.get("SUPERJOB_SECRET_KEY")
     if not api_key:
         raise RuntimeError(
-            "SUPERJOB_SECRET_KEY не задан. Получите ключ на https://api.superjob.ru/"
+            "SUPERJOB_SECRET_KEY не задан"
         )
-
-    norm = []
-    for k, v in params.items():
-        if isinstance(v, str):
-            v = " ".join(v.lower().split())
-        elif isinstance(v, list):
-            v = tuple(v)
-        norm.append((k, v))
-    cache_key = tuple(sorted(norm))
-    if cached := _http_cache_get(cache_key):
-        return cached
 
     headers = {"X-Api-App-Id": api_key}
     last_error: Exception | None = None
@@ -133,7 +122,6 @@ async def _request(params: dict[str, Any], url: str = BASE_URL):
                         )
                     resp.raise_for_status()
                     data = await resp.json()
-                    _http_cache_set(cache_key, data)
                     return data
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             last_error = exc
@@ -145,6 +133,7 @@ async def _request(params: dict[str, Any], url: str = BASE_URL):
 
 
 def _t(field: Any) -> Optional[str]:
+    """Название справочного поля (None для пустого словаря/id=0)."""
     if not isinstance(field, dict):
         return None
     if field.get("id") == 0:
@@ -153,6 +142,7 @@ def _t(field: Any) -> Optional[str]:
 
 
 def _salary(v: dict) -> dict:
+    """Нормализовать блок зарплаты вакансии."""
     smin = v.get("payment_from") or 0
     smax = v.get("payment_to") or 0
     if smin <= 0 and smax <= 0:
@@ -166,7 +156,10 @@ def _salary(v: dict) -> dict:
 
 
 def _combine_description(v: dict) -> Optional[str]:
-    parts = [v.get(f).strip() for f in ("work", "candidat", "compensation") if v.get(f)]
+    """Склеить текстовые блоки описания вакансии."""
+    parts = [
+        v.get(f).strip() for f in ("work", "candidat", "compensation") if v.get(f)
+    ]
     return "\n\n".join(parts) if parts else None
 
 
@@ -460,6 +453,7 @@ async def get_vacancy_details(vacancy_id: int) -> dict[str, Any]:
         raise RuntimeError(f"Вакансия {vacancy_id} не найдена")
     return _project_full(objects[0])
 
+
 @mcp.tool()
 async def get_catalogues(search: Optional[str] = None) -> dict[str, Any]:
     """Справочник категорий (отраслей) SuperJob.
@@ -498,19 +492,25 @@ async def get_catalogues(search: Optional[str] = None) -> dict[str, Any]:
                     {"key": p.get("key"), "title": p.get("title")}
                     for p in positions_all
                 ]
-            catalogues.append({"key": cat.get("key"), "title": title, "positions": positions})
+            catalogues.append(
+                {"key": cat.get("key"), "title": title, "positions": positions}
+            )
         else:
             positions = [
                 {"key": p.get("key"), "title": p.get("title")}
                 for p in positions_all
             ]
-            catalogues.append({"key": cat.get("key"), "title": title, "positions": positions})
+            catalogues.append(
+                {"key": cat.get("key"), "title": title, "positions": positions}
+            )
 
     return {"total": len(catalogues), "catalogues": catalogues}
 
 
-def run_server():
+def run_server() -> None:
+    """Запустить MCP-сервер (streamable-http) в текущем процессе."""
     mcp.run(transport="streamable-http")
+
 
 if __name__ == "__main__":
     run_server()
