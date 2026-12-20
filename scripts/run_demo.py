@@ -48,6 +48,9 @@ async def main() -> None:
             "analityc_iterations": 0,
             "tool_trace": [],
             "models": {"router": "gpt-4o-mini", "vacancy_agent": "gpt-5.1"},
+            "acl_history_review": [],
+            "review_round": 0,
+            "review_verdict": "",
         }
         final = await graph.ainvoke(initial_state)
         logger.info("%s", final["analityc_answer"])

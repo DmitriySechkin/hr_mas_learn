@@ -12,10 +12,22 @@ from hr_mas.metrics.test_set import TEST_SET
 logger = logging.getLogger(__name__)
 
 MODEL_CONFIGS: list[dict[str, str]] = [
-    {"router": "gpt-4o-mini", "vacancy_agent": "gpt-4o-mini"},
-    {"router": "gpt-4o-mini", "vacancy_agent": "gpt-5.1"},
-    {"router": "gpt-5.1", "vacancy_agent": "gpt-5.1"},
-    {"router": "gpt-4o", "vacancy_agent": "gpt-4o"},
+    {"router": "gpt-4o-mini", "vacancy_agent": "gpt-4o-mini", "reviewer": "gpt-4o-mini"},
+    {"router": "gpt-4o-mini", "vacancy_agent": "gpt-5.1", "reviewer": "gpt-4o-mini"},
+    {"router": "gpt-4o-mini", "vacancy_agent": "gpt-4o-mini", "reviewer": "gpt-5.1"},
+    {"router": "gpt-5.1", "vacancy_agent": "gpt-4o-mini", "reviewer": "gpt-5.1"},
+    {"router": "gpt-5.1", "vacancy_agent": "gpt-5.1", "reviewer": "gpt-4o-mini"},
+    {"router": "gpt-5.1", "vacancy_agent": "gpt-5.1", "reviewer": "gpt-5.1"},
+    {"router": "gpt-4o", "vacancy_agent": "gpt-4o", "reviewer": "gpt-5.1"},
+    {"router": "gpt-5.1", "vacancy_agent": "gpt-4o", "reviewer": "gpt-4o"},
+    {"router": "gpt-4o", "vacancy_agent": "gpt-5.1", "reviewer": "gpt-4o"},
+    {"router": "gpt-4o", "vacancy_agent": "gpt-5.1", "reviewer": "gpt-5.1"},
+    {"router": "gpt-4o", "vacancy_agent": "gpt-4o-mini", "reviewer": "gpt-5.1"},
+    {"router": "gpt-4o", "vacancy_agent": "gpt-5.1", "reviewer": "gpt-4o-mini"},
+    {"router": "gpt-5.1", "vacancy_agent": "gpt-5.1", "reviewer": "gpt-4o-mini"},
+    {"router": "gpt-4o", "vacancy_agent": "gpt-4o", "reviewer": "gpt-4o-mini"},
+    {"router": "gpt-4o", "vacancy_agent": "gpt-4o-mini", "reviewer": "gpt-4o-mini"},
+    {"router": "gpt-4o", "vacancy_agent": "gpt-4o", "reviewer": "gpt-4o"},
 ]
 
 _graph: CompiledStateGraph | None = None
@@ -67,6 +79,9 @@ async def run_task(task: dict, models: dict[str, str]) -> dict:
         "analityc_iterations": 0,
         "tool_trace": [],
         "models": models,
+        "acl_history_review": [],
+        "review_round": 0,
+        "review_verdict": "",
     }
     t0 = time.perf_counter()
     final_state = await graph.ainvoke(initial_state)

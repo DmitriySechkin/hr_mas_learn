@@ -3,7 +3,9 @@
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
+from hr_mas.acl import last_review_message
 from hr_mas.nodes.hitl import hitl_feedback
+from hr_mas.nodes.reviewer import reviewer
 from hr_mas.nodes.router import router
 from hr_mas.nodes.vacancy_agent import vacancy_agent
 from hr_mas.nodes.vacancy_tools import vacancy_tools
@@ -11,14 +13,38 @@ from hr_mas.runtime import AppRuntime
 from hr_mas.state import AgentState
 
 MAX_ANALITYC_ITERATIONS = 10
+# 2 раунда ревью = 1 попытка ревизии: request → refuse → revised request → agree.
+MAX_REVIEW_ROUNDS = 2
 
 
 def should_continue(state: AgentState) -> str:
-    """Куда идти после vacancy_agent: в тулы или в finalize."""
+    """Куда идти после vacancy_agent: в тулы или на ревью."""
     last = state["messages"][-1]
     if last.get("role") == "assistant" and last.get("tool_calls"):
         if state.get("analityc_iterations", 0) < MAX_ANALITYC_ITERATIONS:
             return "tools"
+        return END
+    return "reviewer"
+
+
+def should_review_continue(state: AgentState) -> str:
+    """Куда идти после reviewer: на доработку ответа или завершить граф.
+
+    Решение принимается по ``performative`` последнего сообщения в
+    ``acl_history_review`` (а не по tool_calls):
+    ``agree`` → END; ``refuse`` и раунд ревью не превышен → vacancy_agent;
+    ``refuse`` и раунды исчерпаны → END (ответ принимается как есть).
+    """
+    last = last_review_message(state.get("acl_history_review"))
+    if last is None:
+        return END
+
+    performative = last.get("performative")
+    if performative == "agree":
+        return END
+    if performative == "refuse":
+        if int(state.get("review_round") or 0) < MAX_REVIEW_ROUNDS:
+            return "vacancy_agent"
         return END
     return END
 
@@ -48,11 +74,15 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
     async def vacancy_tools_node(state: AgentState) -> dict:
         return await vacancy_tools(state, runtime.mcp_client)
 
+    def reviewer_node(state: AgentState) -> dict:
+        return reviewer(state)
+
     builder = StateGraph(AgentState)
     builder.add_node("router", router_node)
     builder.add_node("hitl_feedback", hitl_feedback_node)
     builder.add_node("vacancy_agent", vacancy_agent_node)
     builder.add_node("vacancy_tools", vacancy_tools_node)
+    builder.add_node("reviewer", reviewer_node)
 
     builder.add_edge(START, "router")
     builder.add_conditional_edges(
@@ -72,8 +102,13 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
     builder.add_conditional_edges(
         "vacancy_agent",
         should_continue,
-        {"tools": "vacancy_tools", END: END},
+        {"tools": "vacancy_tools", "reviewer": "reviewer", END: END},
     )
     builder.add_edge("vacancy_tools", "vacancy_agent")
+    builder.add_conditional_edges(
+        "reviewer",
+        should_review_continue,
+        {"vacancy_agent": "vacancy_agent", END: END},
+    )
 
     return builder.compile()

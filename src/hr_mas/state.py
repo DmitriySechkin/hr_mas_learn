@@ -2,6 +2,7 @@
 
 from typing import Annotated, TypedDict
 
+from hr_mas.acl import FipaACLProtoMsg
 from hr_mas.schemas import RouterType
 
 
@@ -27,3 +28,9 @@ class AgentState(TypedDict):
     analityc_iterations: int
     tool_trace: list[str]
     models: dict[str, str]
+
+    # ── Ревью ответа по FIPA-ACL (protocol=review) ───────────────────
+    # Отдельная история: основной acl_history (если появится) не трогаем.
+    acl_history_review: list[FipaACLProtoMsg]
+    review_round: int
+    review_verdict: str

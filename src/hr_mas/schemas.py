@@ -93,6 +93,20 @@ class AnswerEvaluation(BaseModel):
     reference_criteria: list[str] = []
 
 
+class ReviewFormat(BaseModel):
+    """Structured output ревьюера: вердикт и замечания к ответу аналитика."""
+
+    verdict: Literal["approve", "revise"]
+    issues: list[str] = Field(
+        default_factory=list,
+        description="Конкретные замечания по полноте или техническим деталям.",
+    )
+    suggestions: list[str] = Field(
+        default_factory=list,
+        description="Что именно исправить в ответе (пусто при approve).",
+    )
+
+
 class RouterType(str, Enum):
     """Тип запроса, определённый роутером."""
 
