@@ -1,0 +1,88 @@
+{
+  "run_id": "2026-12-21_00-14-08",
+  "created_at": "2026-12-21T00:14:08",
+  "n_rows": 160,
+  "n_configs": 16,
+  "configs": [
+    {
+      "router": "gpt-4o-mini",
+      "vacancy_agent": "gpt-4o-mini",
+      "reviewer": "gpt-4o-mini"
+    },
+    {
+      "router": "gpt-4o-mini",
+      "vacancy_agent": "gpt-5.1",
+      "reviewer": "gpt-4o-mini"
+    },
+    {
+      "router": "gpt-4o-mini",
+      "vacancy_agent": "gpt-4o-mini",
+      "reviewer": "gpt-5.1"
+    },
+    {
+      "router": "gpt-5.1",
+      "vacancy_agent": "gpt-4o-mini",
+      "reviewer": "gpt-5.1"
+    },
+    {
+      "router": "gpt-5.1",
+      "vacancy_agent": "gpt-5.1",
+      "reviewer": "gpt-4o-mini"
+    },
+    {
+      "router": "gpt-5.1",
+      "vacancy_agent": "gpt-5.1",
+      "reviewer": "gpt-5.1"
+    },
+    {
+      "router": "gpt-4o",
+      "vacancy_agent": "gpt-4o",
+      "reviewer": "gpt-5.1"
+    },
+    {
+      "router": "gpt-5.1",
+      "vacancy_agent": "gpt-4o",
+      "reviewer": "gpt-4o"
+    },
+    {
+      "router": "gpt-4o",
+      "vacancy_agent": "gpt-5.1",
+      "reviewer": "gpt-4o"
+    },
+    {
+      "router": "gpt-4o",
+      "vacancy_agent": "gpt-5.1",
+      "reviewer": "gpt-5.1"
+    },
+    {
+      "router": "gpt-4o",
+      "vacancy_agent": "gpt-4o-mini",
+      "reviewer": "gpt-5.1"
+    },
+    {
+      "router": "gpt-4o",
+      "vacancy_agent": "gpt-5.1",
+      "reviewer": "gpt-4o-mini"
+    },
+    {
+      "router": "gpt-5.1",
+      "vacancy_agent": "gpt-5.1",
+      "reviewer": "gpt-4o-mini"
+    },
+    {
+      "router": "gpt-4o",
+      "vacancy_agent": "gpt-4o",
+      "reviewer": "gpt-4o-mini"
+    },
+    {
+      "router": "gpt-4o",
+      "vacancy_agent": "gpt-4o-mini",
+      "reviewer": "gpt-4o-mini"
+    },
+    {
+      "router": "gpt-4o",
+      "vacancy_agent": "gpt-4o",
+      "reviewer": "gpt-4o"
+    }
+  ]
+}

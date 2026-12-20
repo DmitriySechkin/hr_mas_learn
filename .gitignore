@@ -6,8 +6,6 @@ __pycache__/
 .ipynb_checkpoints/
 data/*.csv
 data/*.json
-!data/.gitkeep
 .scratch/
 .uv-cache/
 .ruff_cache/
-data/runs/
