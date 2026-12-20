@@ -1,0 +1,516 @@
+"""MCP-сервер для API SuperJob (api.superjob.ru/2.0/vacancies/).
+
+Требует ключ SUPERJOB_SECRET_KEY
+"""
+import asyncio
+import logging
+import os
+import statistics
+import time
+from typing import Any, Optional
+from collections import OrderedDict
+import uuid
+from dotenv import load_dotenv
+load_dotenv()
+SUPERJOB_KEY = os.getenv("SUPERJOB_SECRET_KEY")
+
+import aiohttp
+from mcp.server.fastmcp import FastMCP
+
+logger = logging.getLogger(__name__)
+
+BASE_URL = "https://api.superjob.ru/2.0/vacancies/"
+CATALOGUES_URL = "https://api.superjob.ru/2.0/catalogues/"
+RATE_LIMIT_PER_MIN = 120
+REQUEST_TIMEOUT = 30
+HTTP_CACHE_TTL_SEC = 600       # кэш HTTP-ответов
+SEARCH_TTL_SEC = 1800          # кэш выборок (search_id) — 30 минут
+MAX_CACHED_SEARCHES = 100
+
+mcp = FastMCP("superjob", host="0.0.0.0", port=8801, stateless_http=True)
+
+
+# ── HTTP TTL-кэш ─────────────────────────────────────────────────────
+_http_cache: dict[tuple, tuple[float, Any]] = {}
+
+
+def _http_cache_get(key: tuple) -> Any | None:
+    item = _http_cache.get(key)
+    if item and time.monotonic() - item[0] < HTTP_CACHE_TTL_SEC:
+        return item[1]
+    return None
+
+
+def _http_cache_set(key: tuple, value: Any) -> None:
+    _http_cache[key] = (time.monotonic(), value)
+
+
+_searches: "OrderedDict[str, dict]" = OrderedDict()
+
+
+def _search_get(search_id: str) -> dict:
+    entry = _searches.get(search_id)
+    if not entry:
+        raise RuntimeError(
+            f"search_id={search_id!r} не найден. Вызовите search_vacancies заново."
+        )
+    if time.monotonic() - entry["created_at"] > SEARCH_TTL_SEC:
+        del _searches[search_id]
+        raise RuntimeError(
+            f"search_id={search_id!r} устарел (>{SEARCH_TTL_SEC // 60} мин). "
+            "Вызовите search_vacancies заново."
+        )
+    _searches.move_to_end(search_id)
+    return entry
+
+
+def _search_put(vacancies: list[dict], params: dict) -> str:
+    search_id = uuid.uuid4().hex[:12]
+    _searches[search_id] = {
+        "vacancies": vacancies,
+        "params": params,
+        "created_at": time.monotonic(),
+    }
+    while len(_searches) > MAX_CACHED_SEARCHES:
+        _searches.popitem(last=False)
+    return search_id
+
+
+# ── rate limit ───────────────────────────────────────────────────────
+_sem = asyncio.Semaphore(1)
+_last_request_at = 0.0
+
+
+async def _throttle() -> None:
+    global _last_request_at
+    async with _sem:
+        min_interval = 60.0 / RATE_LIMIT_PER_MIN
+        now = time.monotonic()
+        wait = _last_request_at + min_interval - now
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _last_request_at = time.monotonic()
+
+
+async def _request(params: dict[str, Any], url: str = BASE_URL):
+    api_key = SUPERJOB_KEY
+    if not api_key:
+        raise RuntimeError(
+            "SUPERJOB_SECRET_KEY не задан. Получите ключ на https://api.superjob.ru/"
+        )
+
+    norm = []
+    for k, v in params.items():
+        if isinstance(v, str):
+            v = " ".join(v.lower().split())
+        elif isinstance(v, list):
+            v = tuple(v)
+        norm.append((k, v))
+    cache_key = tuple(sorted(norm))
+    if cached := _http_cache_get(cache_key):
+        return cached
+
+    headers = {"X-Api-App-Id": api_key}
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            if attempt == 0:
+                await _throttle()
+            timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, params=params, headers=headers) as resp:
+                    if resp.status == 429:
+                        if attempt == 2:
+                            raise RuntimeError("429 на последней попытке")
+                        wait = min(5 * (2 ** attempt), 15)
+                        logger.warning("429, ждём %ds", wait)
+                        await asyncio.sleep(wait)
+                        continue
+                    if resp.status == 403:
+                        body = await resp.text()
+                        raise RuntimeError(
+                            f"403 Forbidden — проверьте SUPERJOB_SECRET_KEY: {body[:200]}"
+                        )
+                    resp.raise_for_status()
+                    data = await resp.json()
+                    _http_cache_set(cache_key, data)
+                    return data
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            last_error = exc
+            logger.warning("Ошибка (attempt %d): %s", attempt + 1, exc)
+            if attempt < 2:
+                await asyncio.sleep(2 ** attempt)
+
+    raise RuntimeError(f"Не удалось выполнить запрос: {last_error}")
+
+
+def _t(field: Any) -> Optional[str]:
+    if not isinstance(field, dict):
+        return None
+    if field.get("id") == 0:
+        return None
+    return field.get("title")
+
+
+def _salary(v: dict) -> dict:
+    smin = v.get("payment_from") or 0
+    smax = v.get("payment_to") or 0
+    if smin <= 0 and smax <= 0:
+        return {"agreement": True, "currency": v.get("currency")}
+    return {
+        "from": smin or None,
+        "to": smax or None,
+        "currency": v.get("currency"),
+        "agreement": bool(v.get("agreement")),
+    }
+
+
+def _combine_description(v: dict) -> Optional[str]:
+    parts = [v.get(f).strip() for f in ("work", "candidat", "compensation") if v.get(f)]
+    return "\n\n".join(parts) if parts else None
+
+
+def _project_full(v: dict) -> dict:
+    """Полная проекция — для кэша и агрегаторов."""
+    return {
+        "id": v.get("id"),
+        "title": v.get("profession"),
+        "company": v.get("firm_name"),
+        "town": _t(v.get("town")),
+        "address": v.get("address"),
+        "salary": _salary(v),
+        "experience": _t(v.get("experience")),
+        "education": _t(v.get("education")),
+        "type_of_work": _t(v.get("type_of_work")),
+        "place_of_work": _t(v.get("place_of_work")),
+        "date_published": v.get("date_published"),
+        "description": _combine_description(v),
+        "link": v.get("link"),
+    }
+
+
+def _project_short(full_v: dict) -> dict:
+    """Краткая проекция — из уже спроецированной полной (не из сырого API)."""
+    short = dict(full_v)
+    desc = short.pop("description", None)
+    short["preview"] = (desc[:200] + "...") if desc and len(desc) > 200 else desc
+    return short
+
+
+@mcp.tool()
+async def search_vacancies(
+    keyword: Optional[str] = None,
+    town: Optional[str | int] = None,
+    town_ids: Optional[list[int]] = None,
+    date_published_from: Optional[int] = None,
+    date_published_to: Optional[int] = None,
+    period: Optional[int] = None,
+    payment_from: Optional[int] = None,
+    payment_to: Optional[int] = None,
+    type_of_work: Optional[int] = None,
+    age: Optional[int] = None,
+    gender: Optional[int] = None,
+    education: Optional[int] = None,
+    experience: Optional[int] = None,
+    no_agreement: Optional[bool] = None,
+    catalogue_id: Optional[int] = None,
+    catalogue_ids: Optional[list[int]] = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Поиск вакансий на SuperJob. Всегда сортирует новые сверху (sort_new=1).
+
+    Возвращает search_id — используй его в агрегаторах (salary_stats, city_stats,
+    experience_stats, profession_stats) и в get_vacancy_details через id.
+
+    Args:
+        keyword: поисковый запрос ("Python разработчик").
+        town: город — название или ID ("Москва", 4). Москва=4, СПб=14.
+        town_ids: список ID городов (альтернатива town).
+        date_published_from: unixtime — от какой даты.
+        date_published_to: unixtime — до какой даты.
+        period: 1=сутки, 3=3дня, 7=неделя, 0=всё время.
+        payment_from: зарплата от (руб.).
+        payment_to: зарплата до (руб.).
+        type_of_work: 6=полный день, 10=неполный, 12=сменный, 13=частичная,
+            7=временная, 9=вахта.
+        age: возраст соискателя.
+        gender: 0=любой, 2=мужской, 3=женский.
+        education: 2=высшее, 3=неполное высшее, 4=средне-специальное,
+            5=среднее, 6=учащийся.
+        experience: 1=без опыта, 2=от 1 года, 3=от 3 лет, 4=от 6 лет.
+        limit: сколько всего вакансий (1-300). Разбивается на страницы по 100.
+        no_agreement: обязательно указывай 1, если нужна информация по зарплатам в выборке
+        catalogue_id: ID категории (key из get_catalogues) — фильтр по одной отрасли.
+        catalogue_ids: список ID категорий — фильтр по нескольким отраслям.
+
+    Returns:
+        dict: search_id, total, count, has_more, vacancies[] (краткая проекция).
+    """
+    limit = max(1, min(int(limit), 300))
+    page_size = 100
+    n_pages = (limit + page_size - 1) // page_size
+
+    base_params: dict[str, Any] = {"sort_new": 1}
+    if keyword:
+        base_params["keyword"] = keyword
+    if town is not None:
+        base_params["town"] = town
+    if town_ids:
+        for i, tid in enumerate(town_ids):
+            base_params[f"t[{i}]"] = int(tid)
+    if date_published_from is not None:
+        base_params["date_published_from"] = int(date_published_from)
+    if date_published_to is not None:
+        base_params["date_published_to"] = int(date_published_to)
+    if period is not None:
+        base_params["period"] = int(period)
+    if payment_from is not None:
+        base_params["payment_from"] = int(payment_from)
+    if payment_to is not None:
+        base_params["payment_to"] = int(payment_to)
+    if type_of_work is not None:
+        base_params["type_of_work"] = int(type_of_work)
+    if age is not None:
+        base_params["age"] = int(age)
+    if gender is not None:
+        base_params["gender"] = int(gender)
+    if education is not None:
+        base_params["education"] = int(education)
+    if experience is not None:
+        base_params["experience"] = int(experience)
+    if no_agreement is not None:
+        base_params["no_agreement"] = int(no_agreement)
+    if catalogue_id is not None:
+        base_params["catalogues"] = int(catalogue_id)
+    if catalogue_ids:
+        base_params["catalogues"] = ",".join(str(int(x)) for x in catalogue_ids)
+
+    all_vacancies: list[dict] = []
+    total = 0
+    has_more = False
+    fetched_pages = 0
+
+    for page in range(n_pages):
+        count = min(page_size, limit - page * page_size)
+        params = dict(base_params, count=count, page=page)
+        data = await _request(params)
+        if page == 0:
+            total = data.get("total") or 0
+        objects = data.get("objects") or []
+        fetched_pages += 1
+        if not objects:
+            break
+        for v in objects:
+            all_vacancies.append(_project_full(v))
+        has_more = bool(data.get("more"))
+        if not has_more:
+            break
+
+    search_id = _search_put(all_vacancies, base_params)
+
+    return {
+        "search_id": search_id,
+        "total": total,
+        "count": len(all_vacancies),
+        "pages_fetched": fetched_pages,
+        "has_more": has_more,
+        "vacancies": [_project_short(v) for v in all_vacancies],
+    }
+
+
+@mcp.tool()
+async def salary_stats(search_id: str) -> dict[str, Any]:
+    """Статистика зарплат по выборке search_id.
+
+    Считает медиану, min, max, разбивку по опыту. Вакансии без указанной
+    зарплаты (payment_from=payment_to=0) не учитываются.
+
+    Args:
+        search_id: ID выборки (из search_vacancies).
+
+    Returns:
+        dict: sample_size, salary_min, salary_median, salary_max,
+        by_experience{exp_title: {count, salary_median}}.
+    """
+    entry = _search_get(search_id)
+    salaries: list[int] = []
+    by_exp: dict[str, list[int]] = {}
+
+    for v in entry["vacancies"]:
+        s = v.get("salary") or {}
+        vals = [x for x in (s.get("from"), s.get("to")) if x and x > 0]
+        if not vals:
+            continue
+        avg = int(sum(vals) / len(vals))
+        salaries.append(avg)
+        exp = v.get("experience") or "не указано"
+        by_exp.setdefault(exp, []).append(avg)
+
+    return {
+        "sample_size": len(salaries),
+        "salary_min": min(salaries) if salaries else None,
+        "salary_median": int(statistics.median(salaries)) if salaries else None,
+        "salary_max": max(salaries) if salaries else None,
+        "by_experience": {
+            exp: {"count": len(vals), "salary_median": int(statistics.median(vals))}
+            for exp, vals in by_exp.items()
+        },
+    }
+
+
+@mcp.tool()
+async def city_stats(search_id: str, top: int = 10) -> dict[str, Any]:
+    """Распределение вакансий по городам.
+
+    Args:
+        search_id: ID выборки.
+        top: сколько городов вернуть (по умолчанию 10).
+
+    Returns:
+        dict: total_cities, top_cities[{town, count}], other_count.
+    """
+    entry = _search_get(search_id)
+    counts: dict[str, int] = {}
+    for v in entry["vacancies"]:
+        town = v.get("town") or "не указано"
+        counts[town] = counts.get(town, 0) + 1
+
+    sorted_items = sorted(counts.items(), key=lambda x: -x[1])
+    top_items = sorted_items[:top]
+    other = sum(c for _, c in sorted_items[top:])
+
+    return {
+        "total_cities": len(counts),
+        "top_cities": [{"town": t, "count": c} for t, c in top_items],
+        "other_count": other,
+    }
+
+
+@mcp.tool()
+async def experience_stats(search_id: str) -> dict[str, Any]:
+    """Распределение вакансий по опыту работы.
+
+    Args:
+        search_id: ID выборки.
+
+    Returns:
+        dict: by_experience[{experience, count}].
+    """
+    entry = _search_get(search_id)
+    counts: dict[str, int] = {}
+    for v in entry["vacancies"]:
+        exp = v.get("experience") or "не указано"
+        counts[exp] = counts.get(exp, 0) + 1
+
+    return {
+        "by_experience": [
+            {"experience": e, "count": c}
+            for e, c in sorted(counts.items(), key=lambda x: -x[1])
+        ]
+    }
+
+
+@mcp.tool()
+async def profession_stats(search_id: str, top: int = 10) -> dict[str, Any]:
+    """Топ профессий/должностей в выборке.
+
+    Args:
+        search_id: ID выборки.
+        top: сколько вернуть (по умолчанию 10).
+
+    Returns:
+        dict: total_professions, top_professions[{title, count}].
+    """
+    entry = _search_get(search_id)
+    counts: dict[str, int] = {}
+    for v in entry["vacancies"]:
+        title = v.get("title") or "не указано"
+        counts[title] = counts.get(title, 0) + 1
+
+    return {
+        "total_professions": len(counts),
+        "top_professions": [
+            {"title": t, "count": c}
+            for t, c in sorted(counts.items(), key=lambda x: -x[1])[:top]
+        ],
+    }
+
+
+@mcp.tool()
+async def get_vacancy_details(vacancy_id: int) -> dict[str, Any]:
+    """Полное описание конкретной вакансии по её ID.
+
+    Сначала ищет в кэше выборок (без HTTP). Если не находит — запрашивает API.
+
+    Args:
+        vacancy_id: ID вакансии.
+
+    Returns:
+        полная проекция вакансии, включая description.
+    """
+    # 1) ищем в кэше
+    for entry in _searches.values():
+        for v in entry["vacancies"]:
+            if v.get("id") == vacancy_id:
+                return v
+    # 2) не нашли — идём в API
+    data = await _request({"id_vacancy": int(vacancy_id)})
+    objects = data.get("objects") or []
+    if not objects:
+        raise RuntimeError(f"Вакансия {vacancy_id} не найдена")
+    return _project_full(objects[0])
+
+@mcp.tool()
+async def get_catalogues(search: Optional[str] = None) -> dict[str, Any]:
+    """Справочник категорий (отраслей) SuperJob.
+
+    Используй, когда пользователь упоминает категорию/отрасль
+    («IT», «медицина», «продажи», «строительство» и т.п.) —
+    сначала вызови этот тул, найди подходящий key, затем передай
+    его в search_vacancies как catalogue_id. Вызывай для получения id категорий и отраслей.
+
+    Args:
+        search: подстрока для фильтрации по названию категории
+            (регистронезависимо). Если None — вернуть все категории.
+
+    Returns:
+        dict: total, catalogues[{key, title, positions[{key, title}]}].
+    """
+    data = await _request({}, url=CATALOGUES_URL)
+
+    catalogues = []
+    for cat in data or []:
+        title = cat.get("title") or cat.get("title_rus") or ""
+        positions_all = cat.get("positions") or []
+
+        if search:
+            s = search.lower()
+            positions = [
+                {"key": p.get("key"), "title": p.get("title")}
+                for p in positions_all
+                if s in (p.get("title") or "").lower()
+            ]
+            if s not in title.lower() and not positions:
+                continue
+            # если название категории совпало — вернуть все позиции
+            if s in title.lower():
+                positions = [
+                    {"key": p.get("key"), "title": p.get("title")}
+                    for p in positions_all
+                ]
+            catalogues.append({"key": cat.get("key"), "title": title, "positions": positions})
+        else:
+            positions = [
+                {"key": p.get("key"), "title": p.get("title")}
+                for p in positions_all
+            ]
+            catalogues.append({"key": cat.get("key"), "title": title, "positions": positions})
+
+    return {"total": len(catalogues), "catalogues": catalogues}
+
+
+def run_server():
+    mcp.run(transport="streamable-http")
+
+if __name__ == "__main__":
+    run_server()

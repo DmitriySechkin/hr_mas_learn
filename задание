@@ -1,0 +1,259 @@
+Контекст проекта
+Пакетный менеджер: uv (не pip). Зависимости уже установлены в .venv. Не трогать pyproject.toml/uv.lock без необходимости.
+
+Ноутбук-источник: notebooks/MAS2.ipynb — актуальная версия всего кода.
+
+Уже вынесено: MCP-сервер и клиент лежат в mcp_server/ — их нужно синхронизировать с актуальной версией из ноутбука (в ноутбуке могли быть правки: catalogue_id, get_catalogues, no_agreement, _project_short фикс, models: dict в state и т.п.).
+
+Секреты: только из .env (не из Colab userdata). Файл .env в репозиторий не коммитить.
+
+Целевая структура
+text
+hr_mas/
+├── src/
+│   └── hr_mas/
+│       ├── __init__.py
+│       ├── config.py                # load_dotenv(), DEFAULT_MODEL, PRICING, URL, порты
+│       ├── llm.py                   # LlmResponse, llm_call, compute_price
+│       ├── schemas.py               # Vacancy, VacancyFilter, SalaryStats, VacancyReport,
+│       │                            # UserProfile, InterviewPlan, Question,
+│       │                            # AnswerEvaluation, RouterType, RouterFormat
+│       ├── state.py                 # AgentState, add_reducer
+│       ├── prompts.py               # router_prompt, vacancy_agent_prompt
+│       ├── runtime.py               # AppRuntime (singleton): MCP process + client + tools
+│       ├── nodes/
+│       │   ├── __init__.py
+│       │   ├── router.py
+│       │   ├── hitl.py
+│       │   ├── vacancy_agent.py
+│       │   └── vacancy_tools.py
+│       ├── graph.py                 # build_graph(runtime) → CompiledGraph
+│       └── metrics/
+│           ├── __init__.py
+│           ├── test_set.py          # TEST_SET
+│           ├── evaluator.py         # tool_accuracy, evaluate_answer, JudgeFormat, JUDGE_PROMPT
+│           └── runner.py            # run_task, run_experiment, run_all_configs_async, MODEL_CONFIGS
+├── mcp_server/                      # УЖЕ СУЩЕСТВУЕТ — синхронизировать с ноутбуком
+│   ├── server.py                    # актуальная версия из MAS2.ipynb
+│   └── client.py                    # MCPClient + mcp_tools_to_openai_chat_tools
+├── scripts/
+│   ├── run_demo.py                  # CLI: start runtime → build graph → invoke → print
+│   └── run_metrics.py               # прогон тест-сета → DataFrame → data/metrics_report.json
+├── notebooks/
+│   ├── MAS2.ipynb                   # исходник (не трогать)
+│   └── demo.ipynb                   # тонкий: импортирует из hr_mas.*
+├── data/
+│   └── .gitkeep
+├── .env.example
+├── .gitignore
+├── pyproject.toml                   # уже есть — не менять без нужды
+├── uv.lock
+└── README.md
+Маппинг «ячейка MAS2.ipynb → файл»
+Код в ноутбуке	Куда
+LlmResponse, PRISING, compute_price, llm_call	src/hr_mas/llm.py; PRISING и DEFAULT_MODEL_NAME → config.py, импортируются в llm.py
+Все Pydantic-модели + RouterType, RouterFormat	src/hr_mas/schemas.py
+add_reducer, AgentState	src/hr_mas/state.py
+router_prompt, vacancy_agent_prompt	src/hr_mas/prompts.py
+router	src/hr_mas/nodes/router.py
+hitl_feedback	src/hr_mas/nodes/hitl.py
+vacancy_agent	src/hr_mas/nodes/vacancy_agent.py
+_content_to_str, vacancy_tools	src/hr_mas/nodes/vacancy_tools.py
+builder = StateGraph(...), should_continue, MAX_ANALITYC_ITERATIONS, graph = builder.compile()	src/hr_mas/graph.py → функция build_graph(runtime)
+mcp_superjob.py (из ноутбука)	mcp_server/server.py — синхронизировать с MAS2.ipynb
+MCPClient, _get, _sanitize_function_name, mcp_tool_to_openai_chat_tool, mcp_tools_to_openai_chat_tools	mcp_server/client.py
+TEST_SET	src/hr_mas/metrics/test_set.py
+tool_accuracy, JUDGE_PROMPT, JudgeFormat, evaluate_answer	src/hr_mas/metrics/evaluator.py
+run_task, run_experiment, run_all_configs_async, MODEL_CONFIGS	src/hr_mas/metrics/runner.py
+Секция с pd.DataFrame, summary_by_model, by_category, сохранение JSON/CSV	scripts/run_metrics.py
+display(Image(graph.get_graph()...)), graph.ainvoke(initial_state), print(final_state['analityc_answer'])	notebooks/demo.ipynb (тонкий)
+Ключевые правила
+1. Конфиг и секреты
+config.py делает load_dotenv() и читает:
+
+python
+OPENAI_API_KEY         # обязательно
+OPENAI_BASE_URL        # default https://litellm.standard-data.ru/v1
+SUPERJOB_SECRET_KEY    # обязательно
+DEFAULT_MODEL          # default gpt-5.1
+MCP_SERVER_HOST        # default 0.0.0.0
+MCP_SERVER_PORT        # default 8801
+Никаких хардкодов ключей в коде. В mcp_server/server.py — os.environ.get("SUPERJOB_SECRET_KEY") (не глобальная переменная SUPERJOB_KEY из ноутбука — она не переедет).
+
+.env.example:
+
+text
+OPENAI_API_KEY=
+OPENAI_BASE_URL=https://litellm.standard-data.ru/v1
+SUPERJOB_SECRET_KEY=
+DEFAULT_MODEL=gpt-5.1
+MCP_SERVER_HOST=0.0.0.0
+MCP_SERVER_PORT=8801
+2. AppRuntime — singleton в runtime.py
+python
+class AppRuntime:
+    mcp_server_process: Process | None
+    mcp_client: MCPClient | None
+    openai_tools: list[dict]           # конвертированные tool-схемы
+
+    async def start(self) -> None:
+        """Запустить MCP-сервер (отдельный процесс), дождаться, подключить клиент,
+        получить tools, конвертировать в OpenAI-формат."""
+
+    def stop(self) -> None:
+        """Завершить MCP-сервер."""
+
+runtime = AppRuntime()                 # singleton
+Сервер: Process(target=run_server, daemon=True) — импорт run_server из mcp_server.server. В PyCharm обычный fork/spawn работает; для надёжности — mp.get_context("spawn").
+
+Подождать готовности сервера (2–3 сек или цикл проверки TCP-порта) перед connect_to_server.
+
+После connect_to_server — mcp_tools = await client.get_tools_list(), openai_tools = mcp_tools_to_openai_chat_tools(mcp_tools.tools).
+
+3. build_graph(runtime) — ноды как замыкания
+Не импортировать runtime на уровне модуля в нодах — иначе циклы и «замороженное» состояние. Вместо этого:
+
+python
+def build_graph(runtime: AppRuntime) -> CompiledGraph:
+    def router_node(state): ...              # замыкает runtime, если нужно
+    def vacancy_agent_node(state): ...       # использует runtime.openai_tools
+    def vacancy_tools_node(state): ...       # использует runtime.mcp_client
+    ...
+    builder = StateGraph(AgentState)
+    ...
+    return builder.compile()
+4. llm_call — сохранить сигнатуру
+python
+def llm_call(input, structure=None, model=DEFAULT_MODEL, temperature=0.0,
+             tools=None, pricing=PRICING) -> LlmResponse
+Обязательно: raw_response.usage (не response.usage), LlmResponse(...) с именованными аргументами (Pydantic v2).
+
+5. Логика графа — не менять
+router возвращает messages: state["messages"] or [HumanMessage(state["user_input"])] — сохранить.
+
+should_continue использует analityc_iterations — сохранить.
+
+models: dict[str, str] в state — сохранить; в router: model = state.get("models", {}).get("router", DEFAULT_MODEL), в vacancy_agent — .get("vacancy_agent", DEFAULT_MODEL).
+
+input_tokens, output_tokens, price, llm_elapsed_time через Annotated[..., add_reducer] — сохранить. В initial_state — нули.
+
+tool_trace: list[str] — сохранить.
+
+6. Метрики — параллельно через asyncio.gather
+run_all_configs_async(configs, max_concurrency=3, judge_model="gpt-4o-mini") с asyncio.Semaphore. Не ThreadPoolExecutor — MCP-сессия привязана к event loop, в потоках сломается.
+
+scripts/run_metrics.py:
+
+await runtime.start()
+
+graph = build_graph(runtime)
+
+await run_all_configs_async(MODEL_CONFIGS)
+
+DataFrame + summary + by_category
+
+сохранить data/metrics_report.json, data/metrics_experiments.csv, data/metrics_summary.csv
+
+runtime.stop() в finally
+
+7. scripts/run_demo.py — минимальный CLI
+python
+async def main():
+    await runtime.start()
+    try:
+        graph = build_graph(runtime)
+        initial_state = {
+            "user_input": "Какие зарплаты в среднем в категории it разработки в Москве?",
+            "messages": [], "need_clarification": False,
+            "clarification_question": "", "query_type": None, "hitl_number": -1,
+            "input_tokens": 0, "output_tokens": 0, "price": 0.0, "llm_elapsed_time": 0,
+            "analityc_answer": "", "analityc_iterations": 0, "tool_trace": [],
+            "models": {"router": "gpt-4o-mini", "vacancy_agent": "gpt-5.1"},
+        }
+        final = await graph.ainvoke(initial_state)
+        print(final["analityc_answer"])
+        print("tools:", final["tool_trace"])
+    finally:
+        runtime.stop()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+Запуск: uv run python -m scripts.run_demo или uv run python scripts/run_demo.py из корня проекта.
+
+8. notebooks/demo.ipynb — тонкий
+Импортирует из hr_mas. Ячейки:
+
+setup + from dotenv import load_dotenv; load_dotenv()
+
+from hr_mas.runtime import runtime; await runtime.start()
+
+from hr_mas.graph import build_graph; graph = build_graph(runtime); display(Image(graph.get_graph().draw_mermaid_png()))
+
+Один запрос + print(final["analityc_answer"])
+
+2–3 запроса из TEST_SET
+
+Прогон метрик на 1 модели через run_experiment
+
+DataFrame
+
+runtime.stop()
+
+Никакого копипаста кода из ноутбука — только импорты.
+
+9. .gitignore
+.env, .venv/, __pycache__/, .idea/, *.pyc, .ipynb_checkpoints/, data/*.csv, data/*.json (кроме .gitkeep).
+
+10. Docstrings и __init__.py
+В каждом пакете __init__.py (можно пустой).
+
+У всех публичных функций — docstring. У нод — короткие ("""Router: classify intent + decide HITL."""). У llm_call, build_graph, AppRuntime.start/stop — с Args/Returns.
+
+11. requirements.txt — не нужен
+Проект на uv. Зависимости уже в pyproject.toml + .venv. Не трогать.
+
+12. Синхронизация MCP с ноутбуком
+mcp_server/server.py должен содержать актуальную версию из MAS2.ipynb:
+
+search_vacancies с catalogue_id: Optional[int] и catalogue_ids: Optional[list[int]], no_agreement: Optional[bool]
+
+get_catalogues(search: Optional[str])
+
+_project_short(full_v: dict) — фикс двойной проекции (работает с уже спроецированным dict)
+
+_request(params, url: str = BASE_URL) — второй эндпоинт CATALOGUES_URL
+
+_searches, _search_get, _search_put, TTL, LRU — как в ноутбуке
+
+mcp_server/client.py — MCPClient, _get, _sanitize_function_name, mcp_tool_to_openai_chat_tool, mcp_tools_to_openai_chat_tools.
+
+Критерии приёмки
+□ uv sync проходит (если нужно — зависимости уже установлены)
+□ uv run python -m scripts.run_demo с заполненным .env: граф запускается, печатает ответ, tool_trace непустой
+□ uv run python -m scripts.run_metrics с заполненным .env: 1 конфиг × 10 задач, сохраняет data/metrics_report.json + data/metrics_experiments.csv
+□ notebooks/demo.ipynb выполняется, импортирует из hr_mas, без копипаста
+□ grep -r "SUPERJOB_KEY\b\|userdata\|/tmp/mcp_debug" src/ scripts/ mcp_server/ — пусто
+□ grep -rE "sk-[A-Za-z0-9]|v3\.r\.[A-Za-z0-9]" src/ scripts/ mcp_server/ — пусто (ключи только из env)
+□ MCP-сервер стартует: mcp_client.get_tools_list() возвращает 7+ тулов (search_vacancies, salary_stats, city_stats, experience_stats, profession_stats, get_catalogues, get_vacancy_details)
+□ catalogue_id/get_catalogues/no_agreement/_project_short-фикс — присутствуют в mcp_server/server.py
+□ models: dict[str, str] в AgentState, используется в router/vacancy_agent
+□ llm_call использует raw_response.usage (не response.usage)
+□ LlmResponse(...) — именованные аргументы
+□ build_graph(runtime) — ноды-замыкания, не глобальный runtime
+□ notebooks/MAS2.ipynb — не изменён (только demo.ipynb новый)
+□ .env не в git, .env.example без значений — в git
+Чего НЕ делать
+❌ Не менять логику нод, промпты, сигнатуры функций — только перенос.
+
+❌ Не добавлять FIPA-ACL / checkpointer / SQLite — отдельная задача.
+
+❌ Не менять pyproject.toml / uv.lock без необходимости.
+
+❌ Не трогать notebooks/MAS2.ipynb (источник).
+
+❌ Не делать Streamlit / UI.
+
+❌ Не исправлять «спящие» баги (например, llm_answer: list[str] в state) — только перенос. Исправления — отдельным коммитом после приёмки.
+
+Проверка в конце
+Агент должен сам запустить uv run python -m scripts.run_demo с тестовым .env (можно фиктивный SUPERJOB_SECRET_KEY — тогда увидит 403 в tool-результате, но граф пройдёт) и показать вывод. Не оставлять в data/ реальные отчёты с ключами (их там и не будет, но проверить).
