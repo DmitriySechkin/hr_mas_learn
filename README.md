@@ -200,7 +200,6 @@ hr_mas/
 │   ├── run_demo.py         # один запрос через CLI
 │   └── run_metrics.py      # тест-сет → DataFrame → data/*.json|csv
 ├── notebooks/
-│   ├── MAS_2.ipynb         # исходник (не изменяется)
 │   └── demo.ipynb          # демо: импорты из hr_mas, сохранение/загрузка прогона
 ├── tests/
 │   └── test_review_flow.py # офлайн-проверки ревью (без сети и LLM)
