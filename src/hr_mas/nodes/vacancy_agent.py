@@ -13,8 +13,13 @@ from hr_mas.acl import (
     to_agent_messages,
 )
 from hr_mas.config import DEFAULT_MODEL
+from hr_mas.limits import MAX_ANALITYC_ITERATIONS
 from hr_mas.llm import LlmResponse, llm_call
-from hr_mas.prompts import vacancy_agent_prompt, vacancy_agent_revision_prompt
+from hr_mas.prompts import (
+    vacancy_agent_forced_final_prompt,
+    vacancy_agent_prompt,
+    vacancy_agent_revision_prompt,
+)
 from hr_mas.state import AgentState
 
 logger = logging.getLogger(__name__)
@@ -28,14 +33,18 @@ def vacancy_agent(state: AgentState, openai_tools: list[dict]) -> dict:
     повторном входе после ``refuse`` история общения с ревьюером добавляется
     в диалог сообщениями ``AIMessage`` (пользователь — ``HumanMessage``,
     вид ``«sender: content»``), а в system prompt — инструкция переписать ответ.
+    После исчерпания ``MAX_ANALITYC_ITERATIONS`` включается вынужденный
+    финальный проход: ``llm_call`` вызывается без ``tools``, а ответ также
+    отправляется ревьюеру.
 
     Args:
         state: состояние графа.
         openai_tools: tool-схемы MCP-инструментов в формате OpenAI.
 
     Returns:
-        Обновления состояния: ``messages``, метрики LLM, ``analityc_answer``
-        и ``acl_history_review`` с новым ``request``.
+        Обновления состояния: ``messages``, метрики LLM, ``analityc_answer``,
+        ``acl_history_review`` с новым ``request``, а также признаки
+        ``force_final_answer`` / ``final_answer_forced``.
     """
     review_history: list[FipaACLProtoMsg] = list(
         state.get("acl_history_review") or []
@@ -48,7 +57,14 @@ def vacancy_agent(state: AgentState, openai_tools: list[dict]) -> dict:
         )
 
     review_context = to_agent_messages(review_history, include_user=False)
-    system = SystemMessage(content=_build_system_prompt(bool(review_context)))
+    # Вынужденный проход: либо флаг уже выставлен после лимита итераций,
+    # либо лимит достигнут, а модель опять попросила инструмент.
+    forced = bool(state.get("force_final_answer")) or (
+        int(state.get("analityc_iterations") or 0) >= MAX_ANALITYC_ITERATIONS
+    )
+    system = SystemMessage(
+        content=_build_system_prompt(bool(review_context), forced=forced)
+    )
 
     context = state["messages"] or [HumanMessage(content=state["user_input"])]
 
@@ -58,14 +74,22 @@ def vacancy_agent(state: AgentState, openai_tools: list[dict]) -> dict:
         *review_context,
     ]
     model = state.get("models", {}).get("vacancy_agent", DEFAULT_MODEL)
-    response: LlmResponse = llm_call(dialog, tools=openai_tools, model=model)
+    # На вынужденном проходе tools не передаются вовсе — модель не может
+    # запросить инструмент и обязана дать финальный ответ.
+    response: LlmResponse = llm_call(
+        dialog,
+        tools=None if forced else openai_tools,
+        model=model,
+    )
     result = response.response
 
     assistant_msg: dict = {"role": "assistant", "content": result.content or ""}
 
     final_answer = "Не удалось получить ответ агента!"
 
-    if result.tool_calls:
+    # В вынужденном режиме tool_calls игнорируются: ответ уходит ревьюеру
+    # как финальный, даже если провайдер вернул вызов инструмента.
+    if result.tool_calls and not forced:
         assistant_msg["tool_calls"] = [
             {
                 "id": tc.id,
@@ -80,7 +104,12 @@ def vacancy_agent(state: AgentState, openai_tools: list[dict]) -> dict:
 
     else:
         final_answer = result.content or ""
-        logger.info("Аналитик предоставил итоговый ответ")
+        if forced:
+            logger.info(
+                "Аналитик предоставил вынужденный финальный ответ без инструментов"
+            )
+        else:
+            logger.info("Аналитик предоставил итоговый ответ")
         review_history.append(
             build_acl_message(
                 VACANCY_AGENT_NAME, REVIEWER_NAME, "request", final_answer
@@ -96,11 +125,16 @@ def vacancy_agent(state: AgentState, openai_tools: list[dict]) -> dict:
         "analityc_iterations": state["analityc_iterations"] + 1,
         "analityc_answer": final_answer,
         "acl_history_review": review_history,
+        "force_final_answer": forced,
+        "final_answer_forced": bool(state.get("final_answer_forced")) or forced,
     }
 
 
-def _build_system_prompt(with_review_history: bool) -> str:
-    """System prompt агента: правила + инструкция на случай ревью."""
-    if not with_review_history:
-        return vacancy_agent_prompt
-    return vacancy_agent_prompt + "\n\n" + vacancy_agent_revision_prompt
+def _build_system_prompt(with_review_history: bool, *, forced: bool = False) -> str:
+    """System prompt агента: правила + инструкции на ревизию и финальный проход."""
+    parts = [vacancy_agent_prompt]
+    if with_review_history:
+        parts.append(vacancy_agent_revision_prompt)
+    if forced:
+        parts.append(vacancy_agent_forced_final_prompt)
+    return "\n\n".join(parts)

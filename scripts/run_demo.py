@@ -47,14 +47,27 @@ async def main() -> None:
             "analityc_answer": "",
             "analityc_iterations": 0,
             "tool_trace": [],
-            "models": {"router": "gpt-4o-mini", "vacancy_agent": "gpt-5.1"},
+            "models": {
+                "router": "gpt-4o-mini",
+                "vacancy_agent": "gpt-5.1",
+                "reviewer": "gpt-4o-mini",
+            },
             "acl_history_review": [],
             "review_round": 0,
             "review_verdict": "",
+            "force_final_answer": False,
+            "final_answer_forced": False,
+            "completion_status": "",
         }
         final = await graph.ainvoke(initial_state)
         logger.info("%s", final["analityc_answer"])
         logger.info("tools: %s", final["tool_trace"])
+        logger.info(
+            "status: %s (forced final: %s, review: %s)",
+            final.get("completion_status"),
+            final.get("final_answer_forced"),
+            final.get("review_verdict"),
+        )
     finally:
         await runtime.aclose()
         runtime.stop()

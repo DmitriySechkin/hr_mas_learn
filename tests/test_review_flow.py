@@ -6,6 +6,7 @@
 """
 
 import asyncio
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -43,6 +44,10 @@ from hr_mas.graph import (  # noqa: E402
 from hr_mas.llm import LlmResponse  # noqa: E402
 from hr_mas.nodes import reviewer as reviewer_module  # noqa: E402
 from hr_mas.prompts import vacancy_agent_prompt  # noqa: E402
+from hr_mas.state import (  # noqa: E402
+    COMPLETION_STATUS_APPROVED,
+    COMPLETION_STATUS_REJECTED,
+)
 
 USER_INPUT = "Какие зарплаты Python-разработчиков в Москве?"
 MESSAGE_KEYS = {"sender", "receiver", "performative", "language", "ontology", "content"}
@@ -98,6 +103,9 @@ def make_state() -> dict:
         "acl_history_review": [],
         "review_round": 0,
         "review_verdict": "",
+        "force_final_answer": False,
+        "final_answer_forced": False,
+        "completion_status": "",
     }
 
 
@@ -220,6 +228,8 @@ class ReviewFlowTest(unittest.TestCase):
         self.assertEqual(calls["reviewer"], 2)
         self.assertEqual(final["review_round"], 2)
         self.assertEqual(final["review_verdict"], "approve")
+        self.assertEqual(final["completion_status"], COMPLETION_STATUS_APPROVED)
+        self.assertFalse(final["final_answer_forced"])
 
     def test_max_review_rounds_accepts_answer_as_is(self):
         """При постоянном refuse граф делает 1 ревизию и завершается."""
@@ -235,6 +245,8 @@ class ReviewFlowTest(unittest.TestCase):
         self.assertEqual(MAX_REVIEW_ROUNDS, 2)
         self.assertEqual(final["review_round"], MAX_REVIEW_ROUNDS)
         self.assertEqual(final["review_verdict"], "revise")
+        # Отклонённый после исчерпания раундов ответ имеет явный статус.
+        self.assertEqual(final["completion_status"], COMPLETION_STATUS_REJECTED)
         # 1 исходный ответ + 1 попытка ревизии.
         self.assertEqual(calls["agent"], 2)
         self.assertEqual(calls["reviewer"], 2)
@@ -264,6 +276,214 @@ class ReviewFlowTest(unittest.TestCase):
         self.assertTrue(contents[3].startswith(f"{REVIEWER_NAME}: "))
         self.assertIn("не раскрыт регион", contents[3])
         self.assertEqual(contents[4], f"{VACANCY_AGENT_NAME}: Ответ 2")
+
+    def test_forced_final_pass_without_tools_goes_to_reviewer(self):
+        """После лимита итераций агент делает финальный проход без тулов.
+
+        Раньше такой сценарий завершал граф сообщением «Не удалось получить
+        ответ агента!» и обходил ревьюера. Теперь ответ обязательно проходит
+        проверку, а в состоянии есть явные признаки вынужденного прохода и
+        статуса ревью.
+        """
+        tool_call = SimpleNamespace(
+            id="call_limit",
+            function=SimpleNamespace(name="search_vacancies", arguments="{}"),
+        )
+        final_text = "Финальный ответ по уже полученным данным"
+        answers = [
+            FakeMessage(content="", tool_calls=[tool_call])
+            for _ in range(MAX_ANALITYC_ITERATIONS)
+        ] + [FakeMessage(content=final_text)]
+        calls = {"agent": 0}
+        agent_dialogs: list[list] = []
+        tools_per_call: list = []
+        reviewer_dialogs: list[list] = []
+
+        def fake_router(dialog, **kwargs):
+            return llm_response(
+                {
+                    "query_type": "analys",
+                    "need_clarification": False,
+                    "clarification_question": "",
+                }
+            )
+
+        def fake_agent(dialog, **kwargs):
+            agent_dialogs.append(list(dialog))
+            tools_per_call.append(kwargs.get("tools"))
+            index = min(calls["agent"], len(answers) - 1)
+            calls["agent"] += 1
+            return llm_response(answers[index])
+
+        def fake_reviewer(dialog, **kwargs):
+            reviewer_dialogs.append(list(dialog))
+            return llm_response(approve())
+
+        graph = build_graph(FakeRuntime())
+        with (
+            patch("hr_mas.nodes.router.llm_call", fake_router),
+            patch("hr_mas.nodes.vacancy_agent.llm_call", fake_agent),
+            patch("hr_mas.nodes.reviewer.llm_call", fake_reviewer),
+        ):
+            final = asyncio.run(
+                graph.ainvoke(make_state(), {"recursion_limit": 100})
+            )
+
+        # 10 итераций с запросом инструмента + 1 вынужденный проход.
+        self.assertEqual(calls["agent"], MAX_ANALITYC_ITERATIONS + 1)
+        self.assertEqual(len(agent_dialogs), MAX_ANALITYC_ITERATIONS + 1)
+        self.assertIsNotNone(tools_per_call[0])
+        self.assertIsNone(tools_per_call[-1])
+        self.assertIn("инструменты больше недоступны", _content(agent_dialogs[-1][0]))
+        self.assertEqual(final["analityc_answer"], final_text)
+        self.assertNotIn("Не удалось получить ответ", final["analityc_answer"])
+        self.assertEqual(len(reviewer_dialogs), 1)
+        self.assertEqual(
+            [m["performative"] for m in final["acl_history_review"]],
+            ["inform", "request", "agree"],
+        )
+        self.assertTrue(final["final_answer_forced"])
+        self.assertEqual(final["completion_status"], COMPLETION_STATUS_APPROVED)
+
+    def test_reviewer_gets_sample_evidence_and_catches_wrong_median(self):
+        """Ревьюер получает id вакансий, число наблюдений и расчёт медианы.
+
+        В ответе аналитика намеренно указана неверная медиана (500 000 ₽),
+        тогда как salary_stats вернул 195 000 ₽. Ревьюер должен увидеть
+        исходные данные и отправить ответ на доработку.
+        """
+
+        class FakeMCPClient:
+            async def call_mcp_tool(self, name, arguments):
+                if name == "search_vacancies":
+                    payload = {
+                        "search_id": "search-1",
+                        "total": 1,
+                        "count": 1,
+                        "has_more": False,
+                        "vacancies": [
+                            {
+                                "id": 123,
+                                "title": "Python-разработчик",
+                                "company": "Тест",
+                                "town": "Москва",
+                                "salary": {
+                                    "from": 180000,
+                                    "to": 210000,
+                                    "currency": "RUR",
+                                    "agreement": False,
+                                },
+                                "experience": "от 1 года",
+                                "link": "https://example.test/vacancy/123",
+                            }
+                        ],
+                    }
+                    return [SimpleNamespace(text=json.dumps(payload, ensure_ascii=False))]
+                if name == "salary_stats":
+                    payload = {
+                        "sample_size": 1,
+                        "salary_min": 195000,
+                        "salary_median": 195000,
+                        "salary_max": 195000,
+                        "by_experience": {
+                            "от 1 года": {"count": 1, "salary_median": 195000}
+                        },
+                    }
+                    return [SimpleNamespace(text=json.dumps(payload, ensure_ascii=False))]
+                raise AssertionError(f"Неожиданный инструмент: {name}")
+
+        search_call = SimpleNamespace(
+            id="call_search",
+            function=SimpleNamespace(name="search_vacancies", arguments="{}"),
+        )
+        salary_call = SimpleNamespace(
+            id="call_salary",
+            function=SimpleNamespace(
+                name="salary_stats", arguments='{"search_id": "search-1"}'
+            ),
+        )
+        answers = [
+            FakeMessage(content="", tool_calls=[search_call]),
+            FakeMessage(content="", tool_calls=[salary_call]),
+            FakeMessage(
+                content="Медиана зарплаты Python-разработчиков — 500 000 ₽."
+            ),
+            FakeMessage(
+                content="Медиана зарплаты Python-разработчиков — 195 000 ₽."
+            ),
+        ]
+        calls = {"agent": 0}
+        reviewer_dialogs: list[list] = []
+
+        def fake_router(dialog, **kwargs):
+            return llm_response(
+                {
+                    "query_type": "analys",
+                    "need_clarification": False,
+                    "clarification_question": "",
+                }
+            )
+
+        def fake_agent(dialog, **kwargs):
+            index = min(calls["agent"], len(answers) - 1)
+            calls["agent"] += 1
+            return llm_response(answers[index])
+
+        def fake_reviewer(dialog, **kwargs):
+            reviewer_dialogs.append(list(dialog))
+            system_text = _content(dialog[0])
+            answer_text = _content(dialog[-1])
+            if "500 000" in answer_text:
+                evidence_ok = (
+                    "id=123" in system_text
+                    and "sample_size (число наблюдений" in system_text
+                    and "salary_median: 195000" in system_text
+                )
+                if evidence_ok:
+                    return llm_response(
+                        revise("медиана 500 000 не совпадает с salary_median 195000")
+                    )
+                # Если бы исходных данных не было, ревьюер не смог бы поймать
+                # подмену числа.
+                return llm_response(approve())
+            if "195 000" in answer_text:
+                return llm_response(approve())
+            return llm_response(approve())
+
+        runtime = FakeRuntime()
+        runtime.mcp_client = FakeMCPClient()
+        graph = build_graph(runtime)
+        with (
+            patch("hr_mas.nodes.router.llm_call", fake_router),
+            patch("hr_mas.nodes.vacancy_agent.llm_call", fake_agent),
+            patch("hr_mas.nodes.reviewer.llm_call", fake_reviewer),
+        ):
+            final = asyncio.run(graph.ainvoke(make_state()))
+
+        self.assertEqual(calls["agent"], 4)
+        self.assertEqual(len(reviewer_dialogs), 2)
+
+        first_system = _content(reviewer_dialogs[0][0])
+        self.assertIn("id вакансий в выборке (1): 123", first_system)
+        self.assertIn("salary_median: 195000", first_system)
+        self.assertIn(
+            "sample_size (число наблюдений с указанной зарплатой): 1",
+            first_system,
+        )
+        self.assertIn(
+            "Медиана зарплаты Python-разработчиков — 500 000 ₽.",
+            _content(reviewer_dialogs[0][-1]),
+        )
+
+        self.assertEqual(
+            [m["performative"] for m in final["acl_history_review"]],
+            ["inform", "request", "refuse", "request", "agree"],
+        )
+        self.assertIn(
+            "500 000",
+            final["acl_history_review"][2]["content"],
+        )
+        self.assertEqual(final["completion_status"], COMPLETION_STATUS_APPROVED)
 
     def test_agent_gets_history_after_messages_without_user(self):
         """Аналитик: system, messages, затем история ревью без user-сообщения."""
@@ -378,13 +598,15 @@ class ReviewRoutingTest(unittest.TestCase):
         ]
         self.assertEqual(should_continue(state), "tools")
 
-    def test_should_continue_stops_after_iteration_limit(self):
+    def test_should_continue_limits_tools_to_forced_final_pass(self):
         state = make_state()
         state["analityc_iterations"] = MAX_ANALITYC_ITERATIONS
         state["messages"] = [
             {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]}
         ]
-        self.assertEqual(should_continue(state), END)
+        # Тул не выполняется: граф возвращается к агенту, где срабатывает
+        # вынужденный финальный проход без инструментов.
+        self.assertEqual(should_continue(state), "vacancy_agent")
 
     def _review_state(self, performative: str, review_round: int) -> dict:
         state = make_state()

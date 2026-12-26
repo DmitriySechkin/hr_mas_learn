@@ -4,6 +4,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from hr_mas.acl import last_review_message
+from hr_mas.limits import MAX_ANALITYC_ITERATIONS, MAX_REVIEW_ROUNDS
 from hr_mas.nodes.hitl import hitl_feedback
 from hr_mas.nodes.reviewer import reviewer
 from hr_mas.nodes.router import router
@@ -12,18 +13,20 @@ from hr_mas.nodes.vacancy_tools import vacancy_tools
 from hr_mas.runtime import AppRuntime
 from hr_mas.state import AgentState
 
-MAX_ANALITYC_ITERATIONS = 10
-# 2 раунда ревью = 1 попытка ревизии: request → refuse → revised request → agree.
-MAX_REVIEW_ROUNDS = 2
-
 
 def should_continue(state: AgentState) -> str:
-    """Куда идти после vacancy_agent: в тулы или на ревью."""
+    """Куда идти после vacancy_agent: в тулы, на ревью или на финальный проход.
+
+    Если лимит итераций исчерпан, а модель снова просит инструмент, тул НЕ
+    выполняется и граф возвращается в ``vacancy_agent``: там срабатывает
+    вынужденный финальный проход без инструментов, после которого ответ
+    обязательно уходит ревьюеру.
+    """
     last = state["messages"][-1]
     if last.get("role") == "assistant" and last.get("tool_calls"):
         if state.get("analityc_iterations", 0) < MAX_ANALITYC_ITERATIONS:
             return "tools"
-        return END
+        return "vacancy_agent"
     return "reviewer"
 
 
@@ -33,7 +36,8 @@ def should_review_continue(state: AgentState) -> str:
     Решение принимается по ``performative`` последнего сообщения в
     ``acl_history_review`` (а не по tool_calls):
     ``agree`` → END; ``refuse`` и раунд ревью не превышен → vacancy_agent;
-    ``refuse`` и раунды исчерпаны → END (ответ принимается как есть).
+    ``refuse`` и раунды исчерпаны → END (ответ принимается как есть, но
+    ``completion_status`` в состоянии явно равен ``rejected``).
     """
     last = last_review_message(state.get("acl_history_review"))
     if last is None:
@@ -102,7 +106,11 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
     builder.add_conditional_edges(
         "vacancy_agent",
         should_continue,
-        {"tools": "vacancy_tools", "reviewer": "reviewer", END: END},
+        {
+            "tools": "vacancy_tools",
+            "reviewer": "reviewer",
+            "vacancy_agent": "vacancy_agent",
+        },
     )
     builder.add_edge("vacancy_tools", "vacancy_agent")
     builder.add_conditional_edges(

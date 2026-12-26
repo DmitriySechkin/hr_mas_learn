@@ -5,6 +5,10 @@ from typing import Annotated, TypedDict
 from hr_mas.acl import FipaACLProtoMsg
 from hr_mas.schemas import RouterType
 
+# Явный итоговый статус ответа: одобрен ревьюером или отклонён им.
+COMPLETION_STATUS_APPROVED = "approved"
+COMPLETION_STATUS_REJECTED = "rejected"
+
 
 def add_reducer(left, right):
     """Сложить значения из параллельных ветвей графа (токены, цена, время)."""
@@ -34,3 +38,10 @@ class AgentState(TypedDict):
     acl_history_review: list[FipaACLProtoMsg]
     review_round: int
     review_verdict: str
+
+    # ── Финальный проход без инструментов и явный статус завершения ──
+    # force_final_answer — управляющий флаг: инструменты запрещены.
+    # final_answer_forced — итоговый признак, что ответ получен вынужденно.
+    force_final_answer: bool
+    final_answer_forced: bool
+    completion_status: str

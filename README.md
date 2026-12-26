@@ -80,7 +80,8 @@ uv run python -m scripts.run_metrics --configs 1 --concurrency 1   # быстр�
 ```
 
 Результаты: `data/metrics_report.json`, `data/metrics_experiments.csv`,
-`data/metrics_summary.csv`. Сводка и разбивка по категориям попадают в лог (stderr).
+`data/metrics_summary.csv`, `data/metrics_by_category.csv`. Сводка и разбивка
+по категориям попадают в лог (stderr).
 
 Тесты (офлайн, без сети и LLM — вызовы подменены):
 
@@ -142,15 +143,26 @@ uv run python -m mcp_server.server
   лежит запрос пользователя (`inform`).
 - `reviewer` получает **всю** историю общения (`HumanMessage` для пользователя,
   `AIMessage` для агентов, текст `«sender: content»`) и проверяет последний
-  ответ аналитика. Решение о полноте и технических деталях принимает только
-  LLM — регулярных выражений в ревьюере нет.
+  ответ аналитика. В system-сообщение дополнительно добавляется блок
+  «Исходные данные инструментов»: id вакансий и размер выборки из
+  `search_vacancies`, а также расчёты агрегаторов (`sample_size`, медиана,
+  min/max, разбивки по опыту). По нему ревьюер сверяет числа и выводы
+  аналитика, в том числе медиану зарплаты. Решение о полноте, технических
+  деталях и достоверности принимает только LLM — регулярных выражений в
+  ревьюере нет.
 - `refuse.content` — человекочитаемый текст с замечаниями (`Замечания:`) и
   предложениями (`Что исправить:`), `agree.content` — текст одобрения.
 - После `refuse` агент на повторном входе получает историю ревью в диалоге и
   переписывает ответ, затем отправляет новый `request`.
 - `should_review_continue` смотрит на `performative` последнего сообщения:
   `agree` → END; `refuse` и `review_round < MAX_REVIEW_ROUNDS` → `vacancy_agent`;
-  `refuse` и раунды исчерпаны → END (ответ принимается как есть).
+  `refuse` и раунды исчерпаны → END (ответ принимается как есть, но в
+  состоянии выставлен `completion_status = "rejected"`).
+- Если на последней разрешённой итерации модель снова просит инструмент,
+  тул не выполняется: граф возвращается в `vacancy_agent` и там делает
+  **вынужденный финальный проход без инструментов** (`tools=None`), после
+  чего ответ также уходит ревьюеру. Признак прохода — `final_answer_forced`,
+  итоговый статус ревью — `completion_status = "approved" | "rejected"`.
 
 Сообщение — `FipaACLProtoMsg(TypedDict)` из `src/hr_mas/acl.py`:
 
@@ -166,14 +178,19 @@ class FipaACLProtoMsg(TypedDict):
 ```
 
 Итоговый диалог ревьюера:
-`SystemMessage(reviewer_prompt)` + `HumanMessage("user: …")`, `AIMessage("vacancy_agent: …")`, …
+`SystemMessage(reviewer_prompt + блок «Исходные данные инструментов»)` +
+`HumanMessage("user: …")`, `AIMessage("vacancy_agent: …")`, …
 Итоговый диалог аналитика:
 `SystemMessage(vacancy_agent_prompt [+ инструкция на ревизию])` + `messages` + история ревью без `user`.
 
 ### Схема графа
 
 ```
-router → (hitl_feedback → router) → vacancy_agent → [vacancy_tools → vacancy_agent]* → reviewer → (vacancy_agent | END)
+router → (hitl_feedback → router) → vacancy_agent → [vacancy_tools → vacancy_agent]*
+                                      ↑                         ↓
+                                      └── вынужденный финальный проход без инструментов
+                                                                ↓
+                                                            reviewer → (vacancy_agent | END)
 ```
 
 ### Структура папок
@@ -187,6 +204,8 @@ hr_mas/
 │   │                       # ReviewFormat
 │   ├── state.py            # AgentState, add_reducer
 │   ├── acl.py              # FIPA-ACL (protocol=review): сообщения, история
+│   ├── evidence.py         # исходные данные инструментов для ревьюера
+│   ├── limits.py           # MAX_ANALITYC_ITERATIONS, MAX_REVIEW_ROUNDS
 │   ├── prompts.py          # router_prompt, vacancy_agent_prompt, reviewer_prompt
 │   ├── runtime.py          # AppRuntime (singleton): MCP-процесс + клиент + tools
 │   ├── graph.py            # build_graph(runtime) → CompiledGraph
@@ -202,7 +221,8 @@ hr_mas/
 ├── notebooks/
 │   └── demo.ipynb          # демо: импорты из hr_mas, сохранение/загрузка прогона
 ├── tests/
-│   └── test_review_flow.py # офлайн-проверки ревью (без сети и LLM)
+│   ├── test_review_flow.py # ревью, лимиты, финальный проход, сверка зарплат
+│   └── test_metrics_configs.py # группировка по reviewer и таблица README
 └── data/
     └── runs/<дата_время>/  # сохранённые прогоны метрик (не коммитятся)
 ```
@@ -314,6 +334,22 @@ hr_mas/
 - **`throughput_tok_s`** — выходные токены / время LLM;
 - **`total_price_usd`** — стоимость прогона по тарифам `config.PRICING`.
 
+Статусы и признаки завершения в строках метрик:
+
+- `completion_status` — `approved` (ревьюер одобрил) или `rejected`
+  (ответ отклонён и после исчерпания раундов выдан как есть);
+- `final_answer_forced` — `True`, если ответ получен вынужденным финальным
+  проходом без инструментов;
+- `review_verdict` / `review_round` — вердикт и номер раунда ревью.
+
+Сводка группируется по всей тройке `router_model` / `agent_model` /
+`reviewer_model`, а `config_label` имеет вид
+`R=… / A=… / Rev=…`. Поэтому эффект выбора оценщика не теряется.
+`MODEL_CONFIGS` содержит 15 уникальных конфигураций: случайный дубль
+`gpt-5.1 / gpt-5.1 / gpt-4o-mini` удалён (в историческом прогоне он ещё
+встречается, поэтому там 16 конфигураций и 160 строк). Совпадение сводки
+с таблицей ниже проверяет `tests/test_metrics_configs.py`.
+
 Выбранные конфигурации (полная таблица — в `metrics_summary.csv`):
 
 | router | vacancy_agent | reviewer | SR | tool_accuracy | latency | token_budget | $ |
@@ -330,7 +366,7 @@ hr_mas/
 
 | Показатель | Значение |
 | --- | --- |
-| Строк / конфигураций | 160 / 16 (одна конфигурация в списке повторяется — у неё 20 задач) |
+| Строк / конфигураций | 160 / 16 в историческом прогоне (одна конфигурация повторяется — у неё 20 задач; в текущем `MODEL_CONFIGS` дубль удалён, 15 уникальных конфигураций) |
 | Строк с ошибкой выполнения (`latency_ms = 0`) | 33 из 160 — ошибки внешних API (429/таймауты) |
 | SR по успешным 127 строкам | **0.772** |
 | tool_accuracy по успешным строкам | **0.938** |

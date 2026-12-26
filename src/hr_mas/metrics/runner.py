@@ -24,13 +24,21 @@ MODEL_CONFIGS: list[dict[str, str]] = [
     {"router": "gpt-4o", "vacancy_agent": "gpt-5.1", "reviewer": "gpt-5.1"},
     {"router": "gpt-4o", "vacancy_agent": "gpt-4o-mini", "reviewer": "gpt-5.1"},
     {"router": "gpt-4o", "vacancy_agent": "gpt-5.1", "reviewer": "gpt-4o-mini"},
-    {"router": "gpt-5.1", "vacancy_agent": "gpt-5.1", "reviewer": "gpt-4o-mini"},
     {"router": "gpt-4o", "vacancy_agent": "gpt-4o", "reviewer": "gpt-4o-mini"},
     {"router": "gpt-4o", "vacancy_agent": "gpt-4o-mini", "reviewer": "gpt-4o-mini"},
     {"router": "gpt-4o", "vacancy_agent": "gpt-4o", "reviewer": "gpt-4o"},
 ]
 
 _graph: CompiledStateGraph | None = None
+
+
+def config_label(models: dict[str, str]) -> str:
+    """Полная подпись конфигурации, включающая модель оценщика."""
+    return (
+        f"R={models.get('router', '—')} / "
+        f"A={models.get('vacancy_agent', '—')} / "
+        f"Rev={models.get('reviewer', '—')}"
+    )
 
 
 def bind_graph(graph: CompiledStateGraph) -> None:
@@ -58,10 +66,12 @@ async def run_task(task: dict, models: dict[str, str]) -> dict:
 
     Args:
         task: задача из ``TEST_SET`` (query, category, expected_tools, ...).
-        models: модели конфигурации (``router`` / ``vacancy_agent``).
+        models: модели конфигурации (``router`` / ``vacancy_agent`` /
+            ``reviewer``).
 
     Returns:
-        Строка метрик по задаче.
+        Строка метрик по задаче, включая статус ревью и признак
+        вынужденного финального прохода.
     """
     graph = _get_graph()
     initial_state = {
@@ -82,6 +92,9 @@ async def run_task(task: dict, models: dict[str, str]) -> dict:
         "acl_history_review": [],
         "review_round": 0,
         "review_verdict": "",
+        "force_final_answer": False,
+        "final_answer_forced": False,
+        "completion_status": "",
     }
     t0 = time.perf_counter()
     final_state = await graph.ainvoke(initial_state)
@@ -100,6 +113,10 @@ async def run_task(task: dict, models: dict[str, str]) -> dict:
         "price": final_state["price"],
         "llm_elapsed_time": final_state["llm_elapsed_time"],
         "agent_ms": agent_ms,
+        "completion_status": final_state.get("completion_status", ""),
+        "final_answer_forced": final_state.get("final_answer_forced", False),
+        "review_verdict": final_state.get("review_verdict", ""),
+        "review_round": final_state.get("review_round", 0),
     }
 
 
@@ -109,14 +126,15 @@ async def run_experiment(
     """Прогнать весь тест-сет на одной конфигурации моделей.
 
     Args:
-        models: модели конфигурации (``router`` / ``vacancy_agent``).
+        models: модели конфигурации (``router`` / ``vacancy_agent`` /
+            ``reviewer``).
         judge_model: модель-судья для оценки ответов.
 
     Returns:
         Список строк метрик (по одной на задачу).
     """
     rows = []
-    label = f"router={models['router']} | agent={models['vacancy_agent']}"
+    label = config_label(models)
     for i, task in enumerate(TEST_SET, 1):
         logger.info("[%s] %s/%s — %s...", label, i, len(TEST_SET), task["query"][:60])
         try:
@@ -136,6 +154,10 @@ async def run_experiment(
                 "price": 0.0,
                 "llm_elapsed_time": 0,
                 "agent_ms": 0,
+                "completion_status": "error",
+                "final_answer_forced": False,
+                "review_verdict": "",
+                "review_round": 0,
             }
         row["tool_accuracy"] = tool_accuracy(
             row["expected_tools"], row["actual_tools"]
@@ -173,22 +195,38 @@ async def run_all_configs_async(
         judge_model: модель-судья для оценки ответов.
 
     Returns:
-        Плоский список строк метрик по всем конфигурациям.
+        Плоский список строк метрик по всем конфигурациям. Повторы одинаковых
+        троек ``router`` / ``vacancy_agent`` / ``reviewer`` пропускаются.
     """
     sem = asyncio.Semaphore(max_concurrency)
+    # Страховка от случайного повтора конфигурации в переданном списке:
+    # одна и та же тройка моделей не должна прогоняться дважды.
+    unique_configs: list[dict[str, str]] = []
+    seen: set[tuple] = set()
+    for cfg in configs:
+        key = (
+            cfg.get("router"),
+            cfg.get("vacancy_agent"),
+            cfg.get("reviewer"),
+        )
+        if key in seen:
+            logger.warning("Пропущен повтор конфигурации: %s", config_label(cfg))
+            continue
+        seen.add(key)
+        unique_configs.append(cfg)
 
     async def bounded_run(cfg):
         async with sem:
-            logger.info("\n════════ %s ════════", cfg)
+            logger.info("\n════════ %s ════════", config_label(cfg))
             return await run_experiment(cfg, judge_model)
 
     results_per_config = await asyncio.gather(
-        *[bounded_run(cfg) for cfg in configs],
+        *[bounded_run(cfg) for cfg in unique_configs],
         return_exceptions=True,
     )
 
     all_rows = []
-    for cfg, result in zip(configs, results_per_config):
+    for cfg, result in zip(unique_configs, results_per_config):
         if isinstance(result, Exception):
             logger.error("❌ %s: %s", cfg, result)
             continue

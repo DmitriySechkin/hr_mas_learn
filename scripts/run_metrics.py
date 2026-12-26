@@ -6,7 +6,7 @@
     uv run python -m scripts.run_metrics --configs 1    # одна конфигурация
 
 Результаты: ``data/metrics_report.json``, ``data/metrics_experiments.csv``,
-``data/metrics_summary.csv``.
+``data/metrics_summary.csv``, ``data/metrics_by_category.csv``.
 """
 
 import argparse
@@ -33,6 +33,7 @@ from hr_mas.logging_config import configure_logging  # noqa: E402
 from hr_mas.metrics.runner import (  # noqa: E402
     MODEL_CONFIGS,
     bind_graph,
+    config_label,
     run_all_configs_async,
 )
 from hr_mas.runtime import runtime  # noqa: E402
@@ -45,6 +46,7 @@ EXPECTED_COLUMNS = [
     "config_label",
     "router_model",
     "agent_model",
+    "reviewer_model",
     "task_id",
     "category",
     "query",
@@ -58,12 +60,19 @@ EXPECTED_COLUMNS = [
     "input_tokens",
     "output_tokens",
     "price",
+    "completion_status",
+    "final_answer_forced",
+    "review_verdict",
+    "review_round",
     "answer",
 ]
 
 
 def build_frames(all_rows: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Собрать DataFrame экспериментов, сводку по конфигурациям и разбивку по категориям.
+
+    Конфигурация идентифицируется тройкой ``router`` / ``vacancy_agent`` /
+    ``reviewer``: без модели оценщика строки с разными ревьюерами склеивались.
 
     Args:
         all_rows: строки метрик из ``run_all_configs_async``.
@@ -72,17 +81,44 @@ def build_frames(all_rows: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame, pd.D
         Кортеж ``(df, summary, by_category)``.
     """
     df = pd.DataFrame(all_rows)
-    df["router_model"] = df["models"].apply(lambda m: m.get("router"))
-    df["agent_model"] = df["models"].apply(lambda m: m.get("vacancy_agent"))
+    if "models" not in df.columns:
+        df["models"] = [{} for _ in range(len(df))]
+    df["router_model"] = df["models"].apply(
+        lambda m: (m or {}).get("router") or "—"
+    )
+    df["agent_model"] = df["models"].apply(
+        lambda m: (m or {}).get("vacancy_agent") or "—"
+    )
+    df["reviewer_model"] = df["models"].apply(
+        lambda m: (m or {}).get("reviewer") or "—"
+    )
 
     df["config_label"] = df.apply(
-        lambda r: f"R={r['router_model']} / A={r['agent_model']}", axis=1
+        lambda r: config_label(
+            {
+                "router": r["router_model"],
+                "vacancy_agent": r["agent_model"],
+                "reviewer": r["reviewer_model"],
+            }
+        ),
+        axis=1,
     )
+
+    defaults = {
+        "completion_status": "",
+        "final_answer_forced": False,
+        "review_verdict": "",
+        "review_round": 0,
+    }
+    for column, default in defaults.items():
+        if column not in df.columns:
+            df[column] = default
 
     df = df[EXPECTED_COLUMNS]
 
+    # Группировка по всем трём моделям: иначе выбор оценщика теряется.
     summary = (
-        df.groupby(["router_model", "agent_model"])
+        df.groupby(["router_model", "agent_model", "reviewer_model"])
         .agg(
             n_tasks=("task_id", "count"),
             SR=("judge_score", "mean"),
@@ -96,7 +132,11 @@ def build_frames(all_rows: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame, pd.D
         .round(3)
     )
 
-    summary["config"] = summary.index.map(lambda t: f"R={t[0]} / A={t[1]}")
+    summary["config"] = summary.index.map(
+        lambda t: config_label(
+            {"router": t[0], "vacancy_agent": t[1], "reviewer": t[2]}
+        )
+    )
     summary = summary.reset_index()
 
     by_category = (
@@ -113,7 +153,10 @@ def build_frames(all_rows: list[dict]) -> tuple[pd.DataFrame, pd.DataFrame, pd.D
 
 
 def save_reports(
-    all_rows: list[dict], df: pd.DataFrame, summary: pd.DataFrame
+    all_rows: list[dict],
+    df: pd.DataFrame,
+    summary: pd.DataFrame,
+    by_category: pd.DataFrame | None = None,
 ) -> None:
     """Сохранить JSON-отчёт и CSV-таблицы в ``data/``.
 
@@ -121,6 +164,7 @@ def save_reports(
         all_rows: исходные строки метрик (для JSON).
         df: таблица экспериментов.
         summary: сводка по конфигурациям.
+        by_category: разбивка по категориям (если передана).
     """
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     (DATA_DIR / "metrics_report.json").write_text(
@@ -133,6 +177,10 @@ def save_reports(
     (DATA_DIR / "metrics_summary.csv").write_text(
         summary.to_csv(index=False), encoding="utf-8"
     )
+    if by_category is not None:
+        (DATA_DIR / "metrics_by_category.csv").write_text(
+            by_category.reset_index().to_csv(index=False), encoding="utf-8"
+        )
 
 
 async def main(n_configs: int | None, concurrency: int, judge_model: str) -> None:
@@ -159,7 +207,7 @@ async def main(n_configs: int | None, concurrency: int, judge_model: str) -> Non
         runtime.stop()
 
     df, summary, by_category = build_frames(all_rows)
-    save_reports(all_rows, df, summary)
+    save_reports(all_rows, df, summary, by_category)
 
     logger.info("\n=== Сводка по конфигурациям ===")
     logger.info("%s", summary.to_string(index=False))
@@ -168,6 +216,7 @@ async def main(n_configs: int | None, concurrency: int, judge_model: str) -> Non
     logger.info("\nСохранено: %s", DATA_DIR / "metrics_report.json")
     logger.info("Сохранено: %s", DATA_DIR / "metrics_experiments.csv")
     logger.info("Сохранено: %s", DATA_DIR / "metrics_summary.csv")
+    logger.info("Сохранено: %s", DATA_DIR / "metrics_by_category.csv")
 
 
 if __name__ == "__main__":
