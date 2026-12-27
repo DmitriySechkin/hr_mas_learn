@@ -10,12 +10,16 @@ for _path in (ROOT_DIR / "src", ROOT_DIR):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
-from hr_mas.graph import route_after_interviewer  # noqa: E402
+from hr_mas.graph import (  # noqa: E402
+    route_after_interviewer,
+    route_after_interviewer_prepare,
+)
 from hr_mas.llm import LlmResponse  # noqa: E402
 from hr_mas.nodes.interview import (  # noqa: E402
     answer_evaluator,
     coach,
     interviewer,
+    interviewer_prepare,
     smalltalk,
 )
 from hr_mas.schemas import AnswerEvaluation  # noqa: E402
@@ -94,16 +98,35 @@ def make_evaluation(**overrides) -> LlmResponse:
 
 
 class InterviewerTests(unittest.TestCase):
-    def test_asks_main_question_and_saves_answer(self):
+    def _prepared_state(self) -> tuple[dict, dict]:
         state = make_state()
-        with (
-            patch(
-                "hr_mas.nodes.interview._read_input",
-                return_value="Мой ответ",
-            ),
-            patch("builtins.print"),
-        ):
+        prepared = interviewer_prepare(state)
+        state.update(prepared)
+        return state, prepared
+
+    def test_prepare_saves_question_text_and_index(self):
+        _, prepared = self._prepared_state()
+
+        self.assertEqual(prepared["last_question"], "Первый вопрос")
+        self.assertEqual(prepared["last_question_id"], "q1")
+        self.assertEqual(prepared["last_question_topic"], "A")
+        self.assertEqual(prepared["current_question_idx"], 0)
+        self.assertEqual(prepared["interview_status"], "active")
+
+    def test_interviewer_pauses_with_question_payload_and_saves_answer(self):
+        state, _ = self._prepared_state()
+        with patch(
+            "hr_mas.nodes.interview.interrupt",
+            return_value="Мой ответ",
+        ) as mock_interrupt:
             result = interviewer(state)
+
+        payload = mock_interrupt.call_args.args[0]
+        self.assertEqual(payload["type"], "interview_question")
+        self.assertEqual(payload["question"], "Первый вопрос")
+        self.assertEqual(payload["question_id"], "q1")
+        self.assertEqual(payload["question_idx"], 0)
+        self.assertFalse(payload["is_follow_up"])
 
         self.assertEqual(result["interview_status"], "active")
         self.assertEqual(result["last_question"], "Первый вопрос")
@@ -120,35 +143,16 @@ class InterviewerTests(unittest.TestCase):
         )
         self.assertNotIn("coach_action", result)
 
-    def test_question_is_passed_to_input_prompt(self):
-        state = make_state()
-        with (
-            patch(
-                "builtins.input",
-                return_value="Мой ответ",
-            ) as mock_input,
-            patch("builtins.print"),
-        ):
-            result = interviewer(state)
-
-        self.assertEqual(
-            mock_input.call_args.args[0],
-            "Первый вопрос\n> ",
-        )
-        self.assertEqual(result["last_answer"], "Мой ответ")
-
     def test_asks_follow_up_question_from_last_evaluation(self):
         state = make_state()
         state["current_follow_up_idx"] = 1
         state["last_evaluation"] = {
             "follow_up_question": "Что именно происходит с GIL?"
         }
-        with (
-            patch(
-                "hr_mas.nodes.interview._read_input",
-                return_value="Уточнённый ответ",
-            ),
-            patch("builtins.print"),
+        state.update(interviewer_prepare(state))
+        with patch(
+            "hr_mas.nodes.interview.interrupt",
+            return_value="Уточнённый ответ",
         ):
             result = interviewer(state)
 
@@ -162,13 +166,10 @@ class InterviewerTests(unittest.TestCase):
         self.assertEqual(result["last_answer"], "Уточнённый ответ")
 
     def test_exit_keyword_sets_user_exit(self):
-        state = make_state()
-        with (
-            patch(
-                "hr_mas.nodes.interview._read_input",
-                return_value="Выход!",
-            ),
-            patch("builtins.print"),
+        state, _ = self._prepared_state()
+        with patch(
+            "hr_mas.nodes.interview.interrupt",
+            return_value="Выход!",
         ):
             result = interviewer(state)
 
@@ -177,18 +178,20 @@ class InterviewerTests(unittest.TestCase):
         self.assertEqual(result["last_answer"], "Выход!")
         self.assertEqual(result["last_question_id"], "q1")
 
-    def test_no_questions_left_sets_completed_without_input(self):
+    def test_no_questions_left_sets_completed_without_interrupt(self):
         state = make_state()
         state["current_question_idx"] = 3
-        with patch(
-            "hr_mas.nodes.interview._read_input"
-        ) as mock_input:
-            result = interviewer(state)
+        with patch("hr_mas.nodes.interview.interrupt") as mock_interrupt:
+            result = interviewer_prepare(state)
 
         self.assertEqual(result["interview_status"], "completed")
         self.assertEqual(result["coach_action"], "complete")
         self.assertEqual(result["messages"], [])
-        mock_input.assert_not_called()
+        mock_interrupt.assert_not_called()
+        self.assertEqual(
+            route_after_interviewer_prepare({**state, **result}),
+            "complete",
+        )
 
 
 class AnswerEvaluatorTests(unittest.TestCase):
@@ -418,6 +421,20 @@ class CoachTests(unittest.TestCase):
         # Индексы не меняются: coach не возвращает их в обновлении.
         self.assertNotIn("current_question_idx", result)
         self.assertNotIn("current_follow_up_idx", result)
+
+    def test_route_after_interviewer_prepare(self):
+        self.assertEqual(
+            route_after_interviewer_prepare({"interview_status": "active"}),
+            "interviewer",
+        )
+        self.assertEqual(
+            route_after_interviewer_prepare({"interview_status": "completed"}),
+            "complete",
+        )
+        self.assertEqual(
+            route_after_interviewer_prepare({"interview_status": "user_exit"}),
+            "complete",
+        )
 
     def test_route_after_interviewer(self):
         self.assertEqual(

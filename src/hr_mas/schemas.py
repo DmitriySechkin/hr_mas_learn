@@ -141,15 +141,25 @@ class AnswerEvaluation(BaseModel):
 
 
 class FinalReport(BaseModel):
-    """Итоговый отчёт по мок-собеседованию."""
+    """Текстовые поля итогового отчёта.
 
-    avg_score: float = 0.0
-    total_answered: int = 0
-    by_topic: dict[str, float] = {}
-    strengths: list[str] = []
-    weaknesses: list[str] = []
-    recommendations: list[str] = []
-    overall_feedback: str = ""
+    Числовые метрики (avg_score, total_answered, by_topic) считает код:
+    LLM возвращает только текст, чтобы не зависеть от производителя модели
+    и его ограничений на JSON Schema.
+    """
+
+    strengths: list[str] = Field(
+        description="Сильные стороны кандидата по ответам."
+    )
+    weaknesses: list[str] = Field(
+        description="Слабые стороны и пробелы в знаниях."
+    )
+    recommendations: list[str] = Field(
+        description="Конкретные рекомендации по итогам интервью."
+    )
+    overall_feedback: str = Field(
+        description="Итоговый текстовый отзыв по интервью."
+    )
 
 
 class ReviewFormat(BaseModel):

@@ -82,17 +82,19 @@ def llm_call(
     else:
         dialog = input
 
-    tools = tools if tools else []
-
     t0 = time.perf_counter()
     if structure:
-        raw_response = openai_client.beta.chat.completions.parse(
+        kwargs = dict(
             model=model,
             messages=dialog,
             temperature=temperature,
             response_format=structure,
-            tools=tools,
         )
+        # Некоторые OpenAI-совместимые провайдеры (например, GigaChat)
+        # отклоняют пустой tools: поле нужно не передавать, если инструментов нет.
+        if tools:
+            kwargs["tools"] = tools
+        raw_response = openai_client.chat.completions.parse(**kwargs)
         response = (
             raw_response.choices[0].message.parsed.model_dump()
             if not tools
@@ -100,12 +102,10 @@ def llm_call(
         )
 
     else:
-        raw_response = openai_client.chat.completions.create(
-            model=model,
-            messages=dialog,
-            temperature=temperature,
-            tools=tools,
-        )
+        kwargs = dict(model=model, messages=dialog, temperature=temperature)
+        if tools:
+            kwargs["tools"] = tools
+        raw_response = openai_client.chat.completions.create(**kwargs)
 
         response = (
             raw_response.choices[0].message.content

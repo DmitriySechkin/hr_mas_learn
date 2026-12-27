@@ -104,8 +104,11 @@ class LlmCallMessageFormatTest(unittest.TestCase):
 class NodeMessageFormatTest(unittest.TestCase):
     """HITL и ветка интервью добавляют dict-сообщения с ролями OpenAI."""
 
-    @patch("builtins.input", return_value="Москва")
-    def test_hitl_adds_assistant_and_user_dict_messages(self, _input):
+    @patch("hr_mas.nodes.hitl.interrupt", return_value="Москва")
+    @patch("builtins.input")
+    def test_hitl_adds_assistant_and_user_dict_messages(
+        self, mock_input, mock_interrupt
+    ):
         state = {
             "messages": [{"role": "user", "content": "Исходный запрос"}],
             "clarification_question": "Какой город?",
@@ -114,9 +117,12 @@ class NodeMessageFormatTest(unittest.TestCase):
 
         result = hitl_feedback(state)
 
-        # Уточняющий вопрос передаётся в prompt input(), чтобы его было видно
-        # в форме ввода, а не только в логе.
-        _input.assert_called_once_with("Какой город?\n> ")
+        # Вопрос уходит в interrupt-payload, а ввод выполняется вызывающим
+        # кодом, а не внутри ноды графа.
+        mock_interrupt.assert_called_once_with(
+            {"type": "clarification", "question": "Какой город?"}
+        )
+        mock_input.assert_not_called()
 
         # Нода возвращает только новые сообщения: add_messages дописывает их
         # к уже накопленной истории в состоянии.
@@ -133,13 +139,16 @@ class NodeMessageFormatTest(unittest.TestCase):
             ["human", "ai", "human"],
         )
 
-    @patch("hr_mas.nodes.interview._read_input", return_value="Python-разработчик")
-    def test_interviewer_uses_user_role_instead_of_human(self, _input):
+    @patch("hr_mas.nodes.interview.interrupt", return_value="Python-разработчик")
+    def test_interviewer_uses_user_role_instead_of_human(self, _interrupt):
         result = interviewer(
             {
                 "user_input": "",
                 "messages": [],
-                "ranked_questions": [{"text": "Что такое GIL?"}],
+                "last_question": "Что такое GIL?",
+                "last_question_id": "q1",
+                "last_question_topic": "python",
+                "last_is_follow_up": False,
                 "current_question_idx": 0,
             }
         )

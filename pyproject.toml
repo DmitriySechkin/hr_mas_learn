@@ -3,6 +3,8 @@ name="str"
 version="0"
 dependencies = [
     "aiohttp>=3.14.5",
+    "fastapi>=0.169.0",
+    "httpx>=0.29.0",
     "ipykernel>=7.4.0",
     "langchain-classic==1.0.7",
     "langchain-community==0.4.2",
@@ -17,4 +19,5 @@ dependencies = [
     "pydantic>=2.14.4",
     "python-dotenv>=1.2.4",
     "tavily-python>=0.8.5",
+    "uvicorn>=0.58.0",
 ]

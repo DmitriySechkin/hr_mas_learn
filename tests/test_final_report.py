@@ -86,16 +86,23 @@ def make_state() -> dict:
 
 
 def make_report_response() -> LlmResponse:
+    response = FinalReport(
+        strengths=["Сильные стороны от LLM"],
+        weaknesses=["Слабые стороны от LLM"],
+        recommendations=["Рекомендация от LLM"],
+        overall_feedback="Итоговый отзыв от LLM.",
+    ).model_dump()
+    # Даже если модель вернёт лишние/неверные числа, код их игнорирует:
+    # avg_score, total_answered и by_topic считаются по interview_answers.
+    response.update(
+        {
+            "avg_score": 1.0,
+            "total_answered": 1,
+            "by_topic": {"Неверная тема": 1.0},
+        }
+    )
     return LlmResponse(
-        response=FinalReport(
-            avg_score=1.0,
-            total_answered=1,
-            by_topic={"Неверная тема": 1.0},
-            strengths=["Сильные стороны от LLM"],
-            weaknesses=["Слабые стороны от LLM"],
-            recommendations=["Рекомендация от LLM"],
-            overall_feedback="Итоговый отзыв от LLM.",
-        ).model_dump(),
+        response=response,
         elapsed_ms=30,
         input_tokens=300,
         output_tokens=100,
@@ -104,6 +111,20 @@ def make_report_response() -> LlmResponse:
 
 
 class FinalReportTests(unittest.TestCase):
+    def test_llm_schema_has_only_text_fields(self):
+        """В response_format нет динамического dict вроде by_topic."""
+        schema = FinalReport.model_json_schema()
+        self.assertEqual(
+            set(schema["properties"]),
+            {
+                "strengths",
+                "weaknesses",
+                "recommendations",
+                "overall_feedback",
+            },
+        )
+        self.assertEqual(set(schema["required"]), set(schema["properties"]))
+
     def test_recomputes_metrics_and_keeps_llm_text(self):
         state = make_state()
         with patch(

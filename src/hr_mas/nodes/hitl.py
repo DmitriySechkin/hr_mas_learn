@@ -1,20 +1,28 @@
-"""Нода HITL: уточняющий вопрос пользователю в консоли."""
+"""Нода HITL: уточняющий вопрос пользователю через interrupt."""
 
 import logging
 
+from langgraph.types import interrupt
+
+from hr_mas.interaction import INTERRUPT_TYPE_CLARIFICATION
 from hr_mas.state import AgentState
 
 logger = logging.getLogger(__name__)
 
 
 def hitl_feedback(state: AgentState) -> dict:
-    """Задать пользователю уточняющий вопрос и добавить ответ в историю."""
+    """Приостановить граф с уточняющим вопросом и добавить ответ в историю."""
     logger.info("Вызвана нода: hitl_feedback")
     question = state.get("clarification_question") or "Уточните запрос:"
 
     logger.info("\n%s", question)
-    # Вопрос передаётся в prompt input(), чтобы его было видно в форме ввода.
-    clarification = input(f"{question}\n> ")
+    clarification = interrupt(
+        {
+            "type": INTERRUPT_TYPE_CLARIFICATION,
+            "question": question,
+        }
+    )
+    clarification = "" if clarification is None else str(clarification)
 
     return {
         "messages": [

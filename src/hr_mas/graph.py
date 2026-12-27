@@ -19,6 +19,7 @@ from hr_mas.nodes.interview import (
     coach,
     final_report,
     interviewer,
+    interviewer_prepare,
     questions_loader,
     questions_planner,
     session_save,
@@ -131,6 +132,16 @@ def route_after_requirements_agent(state: AgentState) -> str:
     return "finalize"
 
 
+def route_after_interviewer_prepare(state: AgentState) -> str:
+    """Не задавать вопрос, если interviewer_prepare завершил интервью."""
+    if state.get("interview_status") in (
+        INTERVIEW_STATUS_COMPLETED,
+        INTERVIEW_STATUS_USER_EXIT,
+    ):
+        return "complete"
+    return "interviewer"
+
+
 def route_after_interviewer(state: AgentState) -> str:
     """Пропустить оценщика, если интервью уже завершено интервьюером."""
     if state.get("interview_status") in (
@@ -161,7 +172,8 @@ def build_graph(
         checkpointer: хранилище снимков состояний (например,
             ``AsyncSqliteSaver`` из ``hr_mas.checkpoint.open_checkpointer``).
             Если передан, при вызове графа нужно указать
-            ``{"configurable": {"thread_id": ...}}``.
+            ``{"configurable": {"thread_id": ...}}``. Для HITL-пауз
+            (``interrupt()`` в hitl/interview) checkpointer обязателен.
 
     Returns:
         Скомпилированный граф LangGraph.
@@ -205,6 +217,7 @@ def build_graph(
     builder.add_node("requirements_finalize", requirements_finalize)
     builder.add_node("questions_loader", questions_loader_node)
     builder.add_node("questions_planner", questions_planner)
+    builder.add_node("interviewer_prepare", interviewer_prepare)
     builder.add_node("interviewer", interviewer)
     builder.add_node("answer_evaluator", answer_evaluator)
     builder.add_node("coach", coach)
@@ -238,7 +251,15 @@ def build_graph(
     builder.add_edge("requirements_finalize", "questions_loader")
 
     builder.add_edge("questions_loader", "questions_planner")
-    builder.add_edge("questions_planner", "interviewer")
+    builder.add_edge("questions_planner", "interviewer_prepare")
+    builder.add_conditional_edges(
+        "interviewer_prepare",
+        route_after_interviewer_prepare,
+        {
+            "interviewer": "interviewer",
+            "complete": "final_report",
+        },
+    )
     builder.add_conditional_edges(
         "interviewer",
         route_after_interviewer,
@@ -252,8 +273,8 @@ def build_graph(
         "coach",
         route_after_coach,
         {
-            "follow_up": "interviewer",
-            "next": "interviewer",
+            "follow_up": "interviewer_prepare",
+            "next": "interviewer_prepare",
             "pause": "session_save",
             "complete": "final_report",
         },

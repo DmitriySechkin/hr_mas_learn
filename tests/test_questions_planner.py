@@ -13,6 +13,7 @@ for _path in (ROOT_DIR / "src", ROOT_DIR):
 from hr_mas.llm import LlmResponse  # noqa: E402
 from hr_mas.nodes.interview import (  # noqa: E402
     DEFAULT_TOTAL_QUESTIONS,
+    FALLBACK_QUESTIONS_NOTE,
     LLM_KNOWLEDGE_NOTE,
     questions_planner,
 )
@@ -245,8 +246,8 @@ class QuestionsPlannerTests(unittest.TestCase):
             result["interview_plan"]["total_questions"], 4
         )
 
-    def test_llm_failure_returns_empty_plan_with_note(self):
-        state = make_state()
+    def test_llm_failure_returns_consistent_fallback_plan(self):
+        state = make_state(requirements=default_requirements())
 
         with patch(
             "hr_mas.nodes.interview.llm_call",
@@ -254,12 +255,73 @@ class QuestionsPlannerTests(unittest.TestCase):
         ):
             result = questions_planner(state)
 
-        self.assertEqual(result["questions_by_topic"], [])
-        self.assertEqual(result["ranked_questions"], [])
+        plan = result["interview_plan"]
+        self.assertEqual(plan["questions_source"], "fallback")
+        self.assertEqual(plan["total_questions"], DEFAULT_TOTAL_QUESTIONS)
+        self.assertEqual(len(plan["questions"]), DEFAULT_TOTAL_QUESTIONS)
         self.assertEqual(
-            result["interview_plan"]["questions_source"], "llm_knowledge"
+            len(result["ranked_questions"]), DEFAULT_TOTAL_QUESTIONS
         )
-        self.assertEqual(result["messages"][0]["content"], LLM_KNOWLEDGE_NOTE)
+        self.assertEqual(plan["freshness_note"], FALLBACK_QUESTIONS_NOTE)
+        self.assertEqual(
+            result["messages"][0]["content"], FALLBACK_QUESTIONS_NOTE
+        )
+        self.assertTrue(
+            any("Python core" in item["text"] for item in result["ranked_questions"])
+        )
+        self.assertFalse(
+            any("GIL" in item["text"] for item in result["ranked_questions"])
+        )
+
+    def test_empty_llm_plan_uses_fallback_and_keeps_metrics(self):
+        state = make_state(requirements=default_requirements())
+
+        with patch(
+            "hr_mas.nodes.interview.llm_call",
+            return_value=make_llm_response([]),
+        ):
+            result = questions_planner(state)
+
+        self.assertEqual(
+            result["interview_plan"]["questions_source"], "fallback"
+        )
+        self.assertEqual(
+            result["interview_plan"]["total_questions"],
+            DEFAULT_TOTAL_QUESTIONS,
+        )
+        self.assertEqual(result["input_tokens"], 120)
+        self.assertEqual(result["output_tokens"], 40)
+        self.assertEqual(result["price"], 0.002)
+        self.assertEqual(result["llm_elapsed_time"], 15)
+        self.assertEqual(
+            result["messages"][0]["content"], FALLBACK_QUESTIONS_NOTE
+        )
+
+    def test_fallback_is_built_from_role_requirements(self):
+        state = make_state(
+            requirements={
+                "role": "Бухгалтер",
+                "level": "senior",
+                "total_questions": 7,
+                "skills": ["1С"],
+                "topics": ["НДС"],
+            }
+        )
+
+        with patch(
+            "hr_mas.nodes.interview.llm_call",
+            side_effect=RuntimeError("LLM недоступна"),
+        ):
+            result = questions_planner(state)
+
+        texts = [item["text"] for item in result["ranked_questions"]]
+        self.assertEqual(len(texts), 7)
+        self.assertTrue(any("НДС" in text for text in texts))
+        self.assertTrue(any("Бухгалтер" in text for text in texts))
+        self.assertFalse(any("GIL" in text for text in texts))
+        self.assertEqual(
+            result["interview_plan"]["total_questions"], len(texts)
+        )
 
 
 if __name__ == "__main__":

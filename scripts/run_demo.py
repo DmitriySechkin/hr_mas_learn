@@ -23,6 +23,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 from hr_mas.checkpoint import open_checkpointer  # noqa: E402
 from hr_mas.graph import build_graph  # noqa: E402
+from hr_mas.interaction import run_interactive  # noqa: E402
 from hr_mas.logging_config import configure_logging  # noqa: E402
 from hr_mas.runtime import runtime  # noqa: E402
 
@@ -63,7 +64,7 @@ async def main() -> None:
         config = {"configurable": {"thread_id": uuid.uuid4().hex}}
         async with open_checkpointer() as checkpointer:
             graph = build_graph(runtime, checkpointer)
-            final = await graph.ainvoke(initial_state, config)
+            final = await run_interactive(graph, initial_state, config)
         logger.info("%s", final["final_answer"])
         logger.info("tools: %s", final["tool_trace"])
         logger.info(

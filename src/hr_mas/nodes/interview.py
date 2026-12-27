@@ -1,9 +1,10 @@
 """Узлы ветки проведения мок-собеседования.
 
 ``questions_loader`` находит материалы через Tavily и извлекает контент,
-``questions_planner`` формирует пул вопросов по темам, ``interviewer``
-задаёт вопросы через HITL, ``answer_evaluator`` оценивает ответы, а
-``coach`` выбирает follow-up, следующий вопрос или завершение.
+``questions_planner`` формирует пул вопросов по темам,
+``interviewer_prepare`` сохраняет текущий вопрос в состоянии, ``interviewer``
+приостанавливает граф через ``interrupt()``, ``answer_evaluator`` оценивает
+ответы, а ``coach`` выбирает follow-up, следующий вопрос или завершение.
 ``final_report`` формирует итоговый отчёт, ``session_save`` сохраняет его
 в SQLite, ``smalltalk`` отвечает статичным сообщением.
 """
@@ -15,7 +16,10 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 
+from langgraph.types import interrupt
+
 from hr_mas.config import DEFAULT_MODEL
+from hr_mas.interaction import INTERRUPT_TYPE_INTERVIEW_QUESTION
 from hr_mas.llm import LlmResponse, llm_call
 from hr_mas.prompts import (
     answer_evaluator_prompt,
@@ -59,17 +63,27 @@ DONT_KNOW_ANSWERS = {
     "понятия не имею",
 }
 
-DEFAULT_QUESTION = "Что такое GIL?"
-DEFAULT_RAW_QUESTIONS = [
-    "Что такое GIL?",
-    "Чем list отличается от tuple?",
-    "Как работает декоратор в Python?",
-]
-
 QUESTIONS_SEARCH_LIMIT = 15
 QUESTIONS_SELECT_LIMIT = 5
 MAX_SELECTION_SNIPPET_CHARS = 2000
 DEFAULT_TOTAL_QUESTIONS = 7
+FALLBACK_QUESTIONS_LIMIT = DEFAULT_TOTAL_QUESTIONS
+FALLBACK_QUESTIONS_NOTE = (
+    "Не удалось сформировать план вопросов моделью; "
+    "использован резервный набор вопросов."
+)
+GENERIC_FALLBACK_QUESTIONS = (
+    "Расскажите о вашем опыте работы{position}{level_suffix}.",
+    "Приведите пример самой сложной профессиональной задачи, "
+    "которую вы решали{position}.",
+    "Какие профессиональные достижения{position} вы считаете ключевыми?",
+    "Как вы действуете, если задача требует нестандартного подхода?",
+    "Как вы проверяете качество своей работы?",
+    "Расскажите о случае, когда вам пришлось быстро освоить новый "
+    "инструмент или технологию.",
+    "Как вы выстраиваете взаимодействие с коллегами для достижения "
+    "общего результата?",
+)
 MAX_PLANNER_DOCUMENT_CHARS = 6000
 MAX_REPORT_ANSWER_CHARS = 2000
 MAX_REPORT_REASONING_CHARS = 500
@@ -79,20 +93,6 @@ LLM_KNOWLEDGE_NOTE = (
 )
 
 COACH_ACTIONS = ("follow_up", "next", "pause", "complete")
-
-
-def _read_input(default: str, question: str) -> str:
-    """Прочитать ответ пользователя; вне интерактива вернуть заглушку.
-
-    Вопрос передаётся в prompt ``input()``, чтобы пользователь видел его
-    прямо в форме ввода, а не только в логе.
-    """
-    try:
-        return input(f"{question}\n> ")
-    except (EOFError, OSError):
-        # Запуск без доступного stdin (например, из автотеста или конвейера):
-        # граф всё равно должен пройти ветку до конца.
-        return default
 
 
 def _base_update(state: AgentState, content: str, **updates) -> dict:
@@ -150,16 +150,7 @@ def _ranked_questions(state: AgentState) -> list[dict]:
     if ranked:
         return list(ranked)
 
-    raw = state.get("raw_questions") or DEFAULT_RAW_QUESTIONS
-    return [
-        {
-            "text": str(question),
-            "topic": "python",
-            "difficulty": "middle",
-            "source": "vacancy_skills",
-        }
-        for question in raw
-    ]
+    return _fallback_questions(state)
 
 
 def _plan_questions(state: AgentState) -> list[dict]:
@@ -250,6 +241,88 @@ def _requirements_for_questions(
     skills = _as_list(requirements.get("skills"))
     topics = _as_list(requirements.get("topics"))
     return role, level, skills, topics
+
+
+def _fallback_questions(
+    state: AgentState,
+    limit: int = FALLBACK_QUESTIONS_LIMIT,
+) -> list[dict]:
+    """Собрать резервные вопросы по требованиям без вызова LLM.
+
+    Сначала используются темы и навыки из requirements, затем — общие
+    профессиональные вопросы. Fallback не привязан к Python и подходит
+    для специальности из запроса.
+    """
+    role, level, skills, topics = _requirements_for_questions(state)
+    limit = max(1, int(limit))
+    position = f" на позиции «{role}»" if role else ""
+    level_suffix = f", уровень {level}" if level else ""
+
+    candidates: list[tuple[str, str]] = []
+    for topic in topics:
+        topic = topic.strip()
+        if topic:
+            candidates.append(
+                (
+                    topic,
+                    f"Расскажите, как вы применяли знания по теме "
+                    f"«{topic}» на практике.",
+                )
+            )
+    for skill in skills:
+        skill = skill.strip()
+        if skill:
+            candidates.append(
+                (
+                    skill,
+                    f"Приведите пример практического применения навыка "
+                    f"«{skill}».",
+                )
+            )
+    for template in GENERIC_FALLBACK_QUESTIONS:
+        candidates.append(
+            (
+                "Опыт",
+                template.format(position=position, level_suffix=level_suffix),
+            )
+        )
+
+    result: list[dict] = []
+    seen: set[str] = set()
+    for topic, text in candidates:
+        normalized = " ".join(text.casefold().split())
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        result.append(
+            {
+                "text": text,
+                "topic": topic or "Опыт",
+                "difficulty": level or "middle",
+                "source": "vacancy_skills",
+            }
+        )
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _fallback_question_groups(
+    state: AgentState,
+    limit: int = FALLBACK_QUESTIONS_LIMIT,
+) -> list[dict]:
+    """Сгруппировать резервные вопросы в формат ``questions_by_topic``."""
+    groups: list[dict] = []
+    by_topic: dict[str, dict] = {}
+    for question in _fallback_questions(state, limit):
+        topic = question["topic"]
+        group = by_topic.get(topic)
+        if group is None:
+            group = {"topic": topic, "questions": []}
+            by_topic[topic] = group
+            groups.append(group)
+        group["questions"].append({"text": question["text"]})
+    return groups
 
 
 def _build_selection_user_content(
@@ -494,6 +567,7 @@ def _build_planner_user_content(
         "web": "материалы веб-поиска",
         "requirements": "требования",
         "llm_knowledge": "собственные знания LLM",
+        "fallback": "резервные вопросы",
     }
     lines = [
         f"Роль: {role or 'не указана'}",
@@ -613,6 +687,44 @@ def _planner_plan(
     }
 
 
+def _fallback_plan_update(
+    state: AgentState,
+    role: str,
+    level: str,
+    requested_total: int,
+    metrics: dict | None = None,
+) -> dict:
+    """Собрать согласованный резервный план без вызова LLM."""
+    limit = min(FALLBACK_QUESTIONS_LIMIT, max(1, requested_total))
+    topics_out = _fallback_question_groups(state, limit)
+    ranked_questions = [
+        {"text": question["text"], "topic": group["topic"]}
+        for group in topics_out
+        for question in group["questions"]
+    ]
+    raw_questions = [question["text"] for question in ranked_questions]
+    interview_plan = _planner_plan(
+        role,
+        level,
+        topics_out,
+        "fallback",
+        FALLBACK_QUESTIONS_NOTE,
+    )
+    update = _base_update(
+        state,
+        FALLBACK_QUESTIONS_NOTE,
+        interview_plan=interview_plan,
+        questions_by_topic=topics_out,
+        ranked_questions=ranked_questions,
+        raw_questions=raw_questions,
+        current_question_idx=0,
+        current_follow_up_idx=0,
+    )
+    if metrics:
+        update.update(metrics)
+    return update
+
+
 def questions_planner(state: AgentState) -> dict:
     """Сформировать пул вопросов по темам и передать его interviewer."""
     logger.info("Вызвана нода: questions_planner")
@@ -659,18 +771,8 @@ def questions_planner(state: AgentState) -> dict:
         logger.warning(
             "questions_planner: LLM не сформировал план: %s", exc
         )
-        empty_plan = _planner_plan(
-            role, level, [], source, freshness_note
-        )
-        return _base_update(
-            state,
-            freshness_note,
-            interview_plan=empty_plan,
-            questions_by_topic=[],
-            ranked_questions=[],
-            raw_questions=[],
-            current_question_idx=0,
-            current_follow_up_idx=0,
+        return _fallback_plan_update(
+            state, role, level, requested_total
         )
 
     metrics = {
@@ -696,7 +798,10 @@ def questions_planner(state: AgentState) -> dict:
         logger.warning(
             "questions_planner: LLM не вернул ни одного вопроса"
         )
-    elif actual_total < requested_total:
+        return _fallback_plan_update(
+            state, role, level, requested_total, metrics
+        )
+    if actual_total < requested_total:
         logger.warning(
             "questions_planner: получено %d вопросов вместо %d",
             actual_total,
@@ -823,9 +928,14 @@ def _build_evaluation_user_content(
     )
 
 
-def interviewer(state: AgentState) -> dict:
-    """HITL-нода: задать вопрос, прочитать ответ и проверить выход."""
-    logger.info("Вызвана нода: interviewer")
+def interviewer_prepare(state: AgentState) -> dict:
+    """Подготовить вопрос и сохранить его текст и индекс в состоянии.
+
+    Выполняется до ``interrupt()``, поэтому в снимке приостановленного графа
+    уже есть вопрос и индекс. ``interviewer`` после возобновления перечитает
+    эти поля из состояния.
+    """
+    logger.info("Вызвана нода: interviewer_prepare")
     questions = _plan_questions(state)
     question_idx = int(state.get("current_question_idx") or 0)
     follow_up_idx = int(state.get("current_follow_up_idx") or 0)
@@ -833,12 +943,13 @@ def interviewer(state: AgentState) -> dict:
     if question_idx < 0:
         question_idx = 0
     if question_idx >= len(questions):
-        logger.info("interviewer: вопросы в плане закончились")
-        return {
-            "messages": [],
-            "interview_status": INTERVIEW_STATUS_COMPLETED,
-            "coach_action": "complete",
-        }
+        logger.info("interviewer_prepare: вопросы в плане закончились")
+        return _base_update(
+            state,
+            "",
+            interview_status=INTERVIEW_STATUS_COMPLETED,
+            coach_action="complete",
+        )
 
     main_question = questions[question_idx]
     is_follow_up = follow_up_idx > 0
@@ -847,19 +958,71 @@ def interviewer(state: AgentState) -> dict:
         question = str(evaluation.get("follow_up_question") or "").strip()
         if not question:
             question = main_question["text"]
-        question_id = (
-            f"{main_question['question_id']}_f{follow_up_idx}"
-        )
+        question_id = f"{main_question['question_id']}_f{follow_up_idx}"
     else:
         question = main_question["text"]
         question_id = main_question["question_id"]
 
     topic = str(main_question.get("topic") or "")
     logger.info(
+        "interviewer_prepare: вопрос=%s follow_up=%s (%s)",
+        question_id,
+        is_follow_up,
+        question,
+    )
+    return _base_update(
+        state,
+        "",
+        interview_status=INTERVIEW_STATUS_ACTIVE,
+        current_question_idx=question_idx,
+        current_follow_up_idx=follow_up_idx,
+        last_question=question,
+        last_question_id=question_id,
+        last_question_topic=topic,
+        last_is_follow_up=is_follow_up,
+    )
+
+
+def interviewer(state: AgentState) -> dict:
+    """HITL-нода: приостановить граф на вопросе и получить ответ через resume."""
+    logger.info("Вызвана нода: interviewer")
+    if state.get("interview_status") in (
+        INTERVIEW_STATUS_COMPLETED,
+        INTERVIEW_STATUS_USER_EXIT,
+    ):
+        return {"messages": []}
+
+    question = str(state.get("last_question") or "")
+    if not question:
+        logger.warning("interviewer: вопрос не подготовлен")
+        return _base_update(
+            state,
+            "",
+            interview_status=INTERVIEW_STATUS_COMPLETED,
+            coach_action="complete",
+        )
+
+    question_id = str(state.get("last_question_id") or "")
+    topic = str(state.get("last_question_topic") or "")
+    is_follow_up = bool(state.get("last_is_follow_up"))
+    question_idx = int(state.get("current_question_idx") or 0)
+    follow_up_idx = int(state.get("current_follow_up_idx") or 0)
+
+    logger.info(
         "interviewer: вопрос=%s follow_up=%s", question_id, is_follow_up
     )
-    print(f"[interviewer] {question}")
-    answer = _read_input("Заглушка ответа", question)
+    answer = interrupt(
+        {
+            "type": INTERRUPT_TYPE_INTERVIEW_QUESTION,
+            "question": question,
+            "question_id": question_id,
+            "topic": topic,
+            "is_follow_up": is_follow_up,
+            "question_idx": question_idx,
+            "follow_up_idx": follow_up_idx,
+        }
+    )
+    answer = "" if answer is None else str(answer)
 
     updates = {
         "last_question": question,
