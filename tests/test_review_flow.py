@@ -88,7 +88,7 @@ def make_state() -> dict:
         "output_tokens": 0,
         "price": 0.0,
         "llm_elapsed_time": 0,
-        "analityc_answer": "",
+        "final_answer": "",
         "analityc_iterations": 0,
         "tool_trace": [],
         "models": {
@@ -327,8 +327,8 @@ class ReviewFlowTest(unittest.TestCase):
         self.assertIsNotNone(tools_per_call[0])
         self.assertIsNone(tools_per_call[-1])
         self.assertIn("инструменты больше недоступны", _content(agent_dialogs[-1][0]))
-        self.assertEqual(final["analityc_answer"], final_text)
-        self.assertNotIn("Не удалось получить ответ", final["analityc_answer"])
+        self.assertEqual(final["final_answer"], final_text)
+        self.assertNotIn("Не удалось получить ответ", final["final_answer"])
         self.assertEqual(len(reviewer_dialogs), 1)
         self.assertEqual(
             [m["performative"] for m in final["acl_history_review"]],

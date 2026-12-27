@@ -44,7 +44,7 @@ async def main() -> None:
             "output_tokens": 0,
             "price": 0.0,
             "llm_elapsed_time": 0,
-            "analityc_answer": "",
+            "final_answer": "",
             "analityc_iterations": 0,
             "tool_trace": [],
             "models": {
@@ -60,7 +60,7 @@ async def main() -> None:
             "completion_status": "",
         }
         final = await graph.ainvoke(initial_state)
-        logger.info("%s", final["analityc_answer"])
+        logger.info("%s", final["final_answer"])
         logger.info("tools: %s", final["tool_trace"])
         logger.info(
             "status: %s (forced final: %s, review: %s)",

@@ -16,6 +16,7 @@ from hr_mas.nodes.interview import (  # noqa: E402
     answer_evaluator,
     coach,
     interviewer,
+    smalltalk,
 )
 from hr_mas.schemas import AnswerEvaluation  # noqa: E402
 
@@ -118,6 +119,23 @@ class InterviewerTests(unittest.TestCase):
             ],
         )
         self.assertNotIn("coach_action", result)
+
+    def test_question_is_passed_to_input_prompt(self):
+        state = make_state()
+        with (
+            patch(
+                "builtins.input",
+                return_value="Мой ответ",
+            ) as mock_input,
+            patch("builtins.print"),
+        ):
+            result = interviewer(state)
+
+        self.assertEqual(
+            mock_input.call_args.args[0],
+            "Первый вопрос\n> ",
+        )
+        self.assertEqual(result["last_answer"], "Мой ответ")
 
     def test_asks_follow_up_question_from_last_evaluation(self):
         state = make_state()
@@ -294,6 +312,20 @@ class AnswerEvaluatorTests(unittest.TestCase):
         self.assertFalse(result["last_evaluation"]["needs_follow_up"])
         self.assertEqual(
             result["last_evaluation"]["follow_up_question"], ""
+        )
+
+
+class SmalltalkTests(unittest.TestCase):
+    def test_returns_static_hr_message(self):
+        with patch("builtins.print"):
+            result = smalltalk({"messages": []})
+
+        self.assertEqual(result["interview_status"], "active")
+        self.assertEqual(len(result["messages"]), 1)
+        self.assertEqual(result["messages"][0]["role"], "assistant")
+        self.assertIn("HR-ассистент", result["messages"][0]["content"])
+        self.assertEqual(
+            result["final_answer"], result["messages"][0]["content"]
         )
 
 

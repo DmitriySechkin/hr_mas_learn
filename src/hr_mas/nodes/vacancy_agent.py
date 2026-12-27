@@ -42,7 +42,7 @@ def vacancy_agent(state: AgentState, openai_tools: list[dict]) -> dict:
         openai_tools: tool-схемы MCP-инструментов в формате OpenAI.
 
     Returns:
-        Обновления состояния: ``messages``, метрики LLM, ``analityc_answer``,
+        Обновления состояния: ``messages``, метрики LLM, ``final_answer``,
         ``acl_history_review`` с новым ``request``, а также признаки
         ``force_final_answer`` / ``final_answer_forced``.
     """
@@ -127,7 +127,7 @@ def vacancy_agent(state: AgentState, openai_tools: list[dict]) -> dict:
         "price": response.price,
         "llm_elapsed_time": response.elapsed_ms,
         "analityc_iterations": state["analityc_iterations"] + 1,
-        "analityc_answer": final_answer,
+        "final_answer": final_answer,
         "acl_history_review": review_history,
         "force_final_answer": forced,
         "final_answer_forced": bool(state.get("final_answer_forced")) or forced,

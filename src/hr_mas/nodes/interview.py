@@ -4,23 +4,29 @@
 ``questions_planner`` формирует пул вопросов по темам, ``interviewer``
 задаёт вопросы через HITL, ``answer_evaluator`` оценивает ответы, а
 ``coach`` выбирает follow-up, следующий вопрос или завершение.
-``final_report``, ``session_save`` и ``smalltalk`` пока остаются заглушками.
+``final_report`` формирует итоговый отчёт, ``session_save`` сохраняет его
+в SQLite, ``smalltalk`` отвечает статичным сообщением.
 """
 
 import json
 import logging
 import re
+import sqlite3
 import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 
 from hr_mas.config import DEFAULT_MODEL
 from hr_mas.llm import LlmResponse, llm_call
 from hr_mas.prompts import (
     answer_evaluator_prompt,
+    final_report_prompt,
     questions_loader_select_prompt,
     questions_planner_prompt,
 )
 from hr_mas.schemas import (
     AnswerEvaluation,
+    FinalReport,
     QuestionSelection,
     QuestionsPlan,
     QuestionTopic,
@@ -65,6 +71,9 @@ QUESTIONS_SELECT_LIMIT = 5
 MAX_SELECTION_SNIPPET_CHARS = 2000
 DEFAULT_TOTAL_QUESTIONS = 7
 MAX_PLANNER_DOCUMENT_CHARS = 6000
+MAX_REPORT_ANSWER_CHARS = 2000
+MAX_REPORT_REASONING_CHARS = 500
+SESSIONS_DB_PATH = Path("data/sessions.db")
 LLM_KNOWLEDGE_NOTE = (
     "Вопросы сформированы на основе собственных знаний LLM, "
     "без актуальных обновлений."
@@ -73,10 +82,14 @@ LLM_KNOWLEDGE_NOTE = (
 COACH_ACTIONS = ("follow_up", "next", "pause", "complete")
 
 
-def _read_input(default: str) -> str:
-    """Прочитать ответ пользователя; вне интерактива вернуть заглушку."""
+def _read_input(default: str, question: str) -> str:
+    """Прочитать ответ пользователя; вне интерактива вернуть заглушку.
+
+    Вопрос передаётся в prompt ``input()``, чтобы пользователь видел его
+    прямо в форме ввода, а не только в логе.
+    """
     try:
-        return input("> ")
+        return input(f"{question}\n> ")
     except (EOFError, OSError):
         # Запуск без доступного stdin (например, из автотеста или конвейера):
         # граф всё равно должен пройти ветку до конца.
@@ -847,7 +860,7 @@ def interviewer(state: AgentState) -> dict:
         "interviewer: вопрос=%s follow_up=%s", question_id, is_follow_up
     )
     print(f"[interviewer] {question}")
-    answer = _read_input("Заглушка ответа")
+    answer = _read_input("Заглушка ответа", question)
 
     updates = {
         "last_question": question,
@@ -981,43 +994,361 @@ def coach(state: AgentState) -> dict:
     )
 
 
-def final_report(state: AgentState) -> dict:
-    """Заглушка финального отчёта по собеседованию."""
-    logger.info("Вызвана нода: final_report")
-    evaluation = state.get("last_evaluation") or {}
-    final_report = {
-        "summary": "Заглушка итогового отчёта по мок-собеседованию.",
-        "questions_total": len(_ranked_questions(state)),
-        "questions_answered": len(state.get("interview_answers") or []),
-        "last_score": evaluation.get("score"),
-        "recommendation": evaluation.get("recommendation"),
+def _report_metrics(
+    answers: list[dict],
+) -> tuple[float, int, dict[str, float]]:
+    """Посчитать средний балл и средние по темам по всем ответам."""
+    scores: list[float] = []
+    by_topic_scores: dict[str, list[float]] = {}
+    for record in answers:
+        if not isinstance(record, dict):
+            continue
+        evaluation = record.get("evaluation") or {}
+        try:
+            score = float(evaluation.get("score") or 0)
+        except (TypeError, ValueError):
+            score = 0.0
+        scores.append(score)
+        topic = str(record.get("topic") or "Без темы").strip() or "Без темы"
+        by_topic_scores.setdefault(topic, []).append(score)
+
+    avg_score = round(sum(scores) / len(scores), 2) if scores else 0.0
+    by_topic = {
+        topic: round(sum(values) / len(values), 2)
+        for topic, values in by_topic_scores.items()
     }
-    print(f"[final_report] отчёт: {final_report}")
+    return avg_score, len(scores), by_topic
+
+
+def _partial_report_note(status: str, total_answered: int) -> str:
+    """Сформировать пометку о досрочном завершении или отсутствии ответов."""
+    notes = []
+    if status == INTERVIEW_STATUS_USER_EXIT:
+        notes.append("Интервью завершено досрочно по команде пользователя.")
+    if total_answered == 0:
+        notes.append("Ответов на вопросы не получено.")
+    return " ".join(notes)
+
+
+def _string_items(value) -> list[str]:
+    """Привести поле отчёта к списку непустых строк."""
+    if not value:
+        return []
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
+def _format_items(items) -> str:
+    """Склеить список для текстового представления."""
+    return "; ".join(_string_items(items))
+
+
+def _build_final_report_user_content(
+    role: str,
+    level: str,
+    skills: list[str],
+    requirement_topics: list[str],
+    status: str,
+    avg_score: float,
+    total_answered: int,
+    by_topic: dict[str, float],
+    answers: list[dict],
+) -> str:
+    """Сформировать пользовательский промпт для итогового отчёта."""
+    topic_text = ", ".join(
+        f"{topic}: {score}" for topic, score in by_topic.items()
+    )
+    lines = [
+        f"Роль: {role or 'не указана'}",
+        f"Уровень: {level or 'не указан'}",
+        f"Навыки: {', '.join(skills) or 'не указаны'}",
+        f"Темы требований: {', '.join(requirement_topics) or 'не указаны'}",
+        f"Статус интервью: {status}",
+        f"Средний балл: {avg_score}",
+        f"Ответов: {total_answered}",
+        f"Средние по темам: {topic_text or 'нет данных'}",
+        "",
+        "Ответы кандидата:",
+    ]
+    if not answers:
+        lines.append("Ответов нет.")
+        return "\n".join(lines).strip()
+
+    for index, record in enumerate(answers, start=1):
+        if not isinstance(record, dict):
+            continue
+        evaluation = record.get("evaluation") or {}
+        answer = str(record.get("answer") or "").strip()
+        if len(answer) > MAX_REPORT_ANSWER_CHARS:
+            answer = answer[:MAX_REPORT_ANSWER_CHARS] + "..."
+        reasoning = str(evaluation.get("reasoning") or "").strip()
+        if len(reasoning) > MAX_REPORT_REASONING_CHARS:
+            reasoning = reasoning[:MAX_REPORT_REASONING_CHARS] + "..."
+        lines.extend(
+            [
+                f"[Ответ {index}]",
+                f"Вопрос: {record.get('question') or ''}",
+                f"Тема: {record.get('topic') or 'Без темы'}",
+                f"Номер follow-up: {record.get('follow_up_idx')}",
+                f"Follow-up: {'да' if record.get('is_follow_up') else 'нет'}",
+                f"Ответ: {answer}",
+                f"Оценка: {evaluation.get('score')}",
+                f"Confidence: {evaluation.get('confidence')}",
+                "Сильные стороны: "
+                f"{_format_items(evaluation.get('strengths')) or 'не указаны'}",
+                "Пробелы: "
+                f"{_format_items(evaluation.get('gaps')) or 'не указаны'}",
+                f"is_dont_know: {evaluation.get('is_dont_know')}",
+                f"is_off_topic: {evaluation.get('is_off_topic')}",
+                f"Reasoning: {reasoning}",
+                "",
+            ]
+        )
+    return "\n".join(lines).strip()
+
+
+def _fallback_final_report(
+    answers: list[dict],
+    avg_score: float,
+    total_answered: int,
+    by_topic: dict[str, float],
+    note: str,
+) -> dict:
+    """Собрать отчёт без LLM, если вызов модели не удался."""
+    strengths: list[str] = []
+    weaknesses: list[str] = []
+    for record in answers:
+        if not isinstance(record, dict):
+            continue
+        evaluation = record.get("evaluation") or {}
+        for item in _string_items(evaluation.get("strengths")):
+            if item not in strengths:
+                strengths.append(item)
+        for item in _string_items(evaluation.get("gaps")):
+            if item not in weaknesses:
+                weaknesses.append(item)
+
+    recommendations = []
+    if total_answered == 0:
+        recommendations.append(
+            "Ответьте на вопросы интервью, чтобы получить развёрнутую оценку."
+        )
+    else:
+        recommendations.append(
+            "Повторите темы с наименьшими оценками и потренируйтесь "
+            "формулировать ответы."
+        )
+
+    overall = (
+        "Не удалось получить текстовый отзыв LLM; "
+        "числовые метрики рассчитаны автоматически."
+    )
+    if note:
+        overall = f"{overall} {note}"
+    return {
+        "avg_score": avg_score,
+        "total_answered": total_answered,
+        "by_topic": by_topic,
+        "strengths": strengths[:10],
+        "weaknesses": weaknesses[:10],
+        "recommendations": recommendations,
+        "overall_feedback": overall,
+    }
+
+
+def _format_final_report_message(report: dict) -> str:
+    """Сформировать текст итогового отчёта для пользователя."""
+    lines = [
+        "Итоговый отчёт по мок-собеседованию:",
+        f"Средний балл: {report.get('avg_score', 0)}",
+        f"Ответов: {report.get('total_answered', 0)}",
+    ]
+    by_topic = report.get("by_topic") or {}
+    if by_topic:
+        lines.append(
+            "Средние по темам: "
+            + ", ".join(f"{topic}: {score}" for topic, score in by_topic.items())
+        )
+    if report.get("strengths"):
+        lines.append(
+            "Сильные стороны: " + _format_items(report["strengths"])
+        )
+    if report.get("weaknesses"):
+        lines.append(
+            "Слабые стороны: " + _format_items(report["weaknesses"])
+        )
+    if report.get("recommendations"):
+        lines.append(
+            "Рекомендации: " + _format_items(report["recommendations"])
+        )
+    overall = str(report.get("overall_feedback") or "").strip()
+    if overall:
+        lines.append(f"Итог: {overall}")
+    return "\n".join(lines)
+
+
+def final_report(state: AgentState) -> dict:
+    """LLM-нода: сформировать итоговый отчёт, цифры пересчитать самим."""
+    logger.info("Вызвана нода: final_report")
+    role, level, skills, requirement_topics = _requirements_for_questions(state)
+    answers = list(state.get("interview_answers") or [])
+    avg_score, total_answered, by_topic = _report_metrics(answers)
+    status = str(state.get("interview_status") or INTERVIEW_STATUS_ACTIVE)
+    note = _partial_report_note(status, total_answered)
+
+    dialog = [
+        {"role": "system", "content": final_report_prompt},
+        {
+            "role": "user",
+            "content": _build_final_report_user_content(
+                role,
+                level,
+                skills,
+                requirement_topics,
+                status,
+                avg_score,
+                total_answered,
+                by_topic,
+                answers,
+            ),
+        },
+    ]
+    model = state.get("models", {}).get("final_report", DEFAULT_MODEL)
+    try:
+        llm_result: LlmResponse = llm_call(
+            dialog, structure=FinalReport, model=model
+        )
+    except Exception as exc:
+        logger.warning(
+            "final_report: LLM не сформировал отчёт: %s", exc
+        )
+        report = _fallback_final_report(
+            answers, avg_score, total_answered, by_topic, note
+        )
+        message = _format_final_report_message(report)
+        return _base_update(
+            state,
+            message,
+            final_report=report,
+            final_answer=message,
+        )
+
+    metrics = {
+        "input_tokens": llm_result.input_tokens,
+        "output_tokens": llm_result.output_tokens,
+        "price": llm_result.price,
+        "llm_elapsed_time": llm_result.elapsed_ms,
+    }
+    raw_report = llm_result.response
+    if isinstance(raw_report, FinalReport):
+        raw_report = raw_report.model_dump()
+    if not isinstance(raw_report, dict):
+        raw_report = {}
+
+    overall_feedback = str(raw_report.get("overall_feedback") or "").strip()
+    if not overall_feedback:
+        overall_feedback = "Итоговый отчёт сформирован по результатам интервью."
+    if note and note not in overall_feedback:
+        overall_feedback = f"{overall_feedback} {note}".strip()
+
+    report = {
+        "avg_score": avg_score,
+        "total_answered": total_answered,
+        "by_topic": by_topic,
+        "strengths": _string_items(raw_report.get("strengths")),
+        "weaknesses": _string_items(raw_report.get("weaknesses")),
+        "recommendations": _string_items(
+            raw_report.get("recommendations")
+        ),
+        "overall_feedback": overall_feedback,
+    }
+    logger.info(
+        "final_report: avg=%s, answered=%s", avg_score, total_answered
+    )
+    message = _format_final_report_message(report)
     return _base_update(
         state,
-        f"[stub] final_report: {final_report}",
-        final_report=final_report,
+        message,
+        final_report=report,
+        final_answer=message,
+        **metrics,
     )
 
 
 def session_save(state: AgentState) -> dict:
-    """Заглушка сохранения сессии собеседования."""
+    """Сохранить итоговый отчёт сессии в SQLite с датой и временем."""
     logger.info("Вызвана нода: session_save")
-    session_id = state.get("session_id") or str(uuid.uuid4())
-    print(f"[session_save] сессия {session_id} сохранена (заглушка)")
-    return _base_update(
-        state,
-        f"[stub] session_save: {session_id}",
-        session_id=session_id,
-    )
+    session_id = str(state.get("session_id") or uuid.uuid4())
+    saved_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    role, level, _, _ = _requirements_for_questions(state)
+    status = str(state.get("interview_status") or "")
+    report = state.get("final_report") or {}
+    report_json = json.dumps(report, ensure_ascii=False, default=str)
+
+    try:
+        SESSIONS_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(SESSIONS_DB_PATH)
+        try:
+            with connection:
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS interview_sessions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id TEXT NOT NULL UNIQUE,
+                        saved_at TEXT NOT NULL,
+                        role TEXT,
+                        level TEXT,
+                        interview_status TEXT,
+                        final_report TEXT NOT NULL
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO interview_sessions (
+                        session_id, saved_at, role, level,
+                        interview_status, final_report
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(session_id) DO UPDATE SET
+                        saved_at=excluded.saved_at,
+                        role=excluded.role,
+                        level=excluded.level,
+                        interview_status=excluded.interview_status,
+                        final_report=excluded.final_report
+                    """,
+                    (
+                        session_id,
+                        saved_at,
+                        role,
+                        level,
+                        status,
+                        report_json,
+                    ),
+                )
+        finally:
+            connection.close()
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning(
+            "session_save: не удалось сохранить сессию: %s", exc
+        )
+    else:
+        logger.info(
+            "session_save: отчёт сессии %s сохранён в %s",
+            session_id,
+            SESSIONS_DB_PATH,
+        )
+
+    return _base_update(state, "", session_id=session_id)
 
 
 def smalltalk(state: AgentState) -> dict:
-    """Заглушка smalltalk: дружелюбный ответ вне ветки собеседования."""
+    """Статичный дружелюбный ответ вне ветки собеседования."""
     logger.info("Вызвана нода: smalltalk")
     message = (
         "Привет! Я HR-ассистент: могу проанализировать вакансии или "
         "провести мок-собеседование."
     )
     print(f"[smalltalk] {message}")
-    return _base_update(state, message)
+    return _base_update(state, message, final_answer=message)

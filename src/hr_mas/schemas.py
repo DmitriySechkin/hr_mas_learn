@@ -140,6 +140,18 @@ class AnswerEvaluation(BaseModel):
     reasoning: str = ""
 
 
+class FinalReport(BaseModel):
+    """Итоговый отчёт по мок-собеседованию."""
+
+    avg_score: float = 0.0
+    total_answered: int = 0
+    by_topic: dict[str, float] = {}
+    strengths: list[str] = []
+    weaknesses: list[str] = []
+    recommendations: list[str] = []
+    overall_feedback: str = ""
+
+
 class ReviewFormat(BaseModel):
     """Structured output ревьюера: вердикт и замечания к ответу аналитика."""
 

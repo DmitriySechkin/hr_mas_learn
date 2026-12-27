@@ -32,7 +32,7 @@ class AgentState(TypedDict):
     output_tokens: Annotated[int, add_reducer]
     price: Annotated[float, add_reducer]
     llm_elapsed_time: Annotated[int, add_reducer]
-    analityc_answer: str
+    final_answer: str
     analityc_iterations: int
     tool_trace: list[str]
     models: dict[str, str]
