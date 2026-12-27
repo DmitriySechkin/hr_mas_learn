@@ -18,6 +18,12 @@ OPENAI_BASE_URL: str = os.getenv(
 DEFAULT_MODEL: str = (
     os.getenv("DEFAULT_MODEL") or os.getenv("DEFUALT_MODEL_NAME") or "gpt-5.1"
 )
+# Таймауты HTTP-клиента LLM в секундах. Общий таймаут увеличен относительно
+# стандартных 600 с OpenAI SDK: reasoning-модели могут долго формировать ответ.
+LLM_TIMEOUT_SEC: float = float(os.getenv("LLM_TIMEOUT_SEC", "1800"))
+LLM_CONNECT_TIMEOUT_SEC: float = float(
+    os.getenv("LLM_CONNECT_TIMEOUT_SEC", "60")
+)
 
 # ── SuperJob / MCP-сервер ────────────────────────────────────────────
 SUPERJOB_SECRET_KEY: str = os.getenv("SUPERJOB_SECRET_KEY", "")

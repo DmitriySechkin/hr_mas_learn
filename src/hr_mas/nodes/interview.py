@@ -13,8 +13,11 @@ import uuid
 
 from hr_mas.config import DEFAULT_MODEL
 from hr_mas.llm import LlmResponse, llm_call
-from hr_mas.prompts import questions_loader_select_prompt
-from hr_mas.schemas import QuestionSelection
+from hr_mas.prompts import (
+    questions_loader_select_prompt,
+    questions_planner_prompt,
+)
+from hr_mas.schemas import QuestionSelection, QuestionsPlan, QuestionTopic
 from hr_mas.state import AgentState
 
 logger = logging.getLogger(__name__)
@@ -31,6 +34,12 @@ DEFAULT_RAW_QUESTIONS = [
 QUESTIONS_SEARCH_LIMIT = 15
 QUESTIONS_SELECT_LIMIT = 5
 MAX_SELECTION_SNIPPET_CHARS = 2000
+DEFAULT_TOTAL_QUESTIONS = 7
+MAX_PLANNER_DOCUMENT_CHARS = 6000
+LLM_KNOWLEDGE_NOTE = (
+    "Вопросы сформированы на основе собственных знаний LLM, "
+    "без актуальных обновлений."
+)
 
 COACH_ACTIONS = ("follow_up", "next", "skip_topic", "pause", "complete")
 
@@ -75,7 +84,26 @@ def _with_user_message(
 
 
 def _ranked_questions(state: AgentState) -> list[dict]:
-    """Вернуть ранжированные вопросы или собрать их из raw_questions."""
+    """Вернуть вопросы по темам или собрать их из запасных полей."""
+    grouped = state.get("questions_by_topic") or []
+    if grouped:
+        flattened = []
+        for group in grouped:
+            if not isinstance(group, dict):
+                continue
+            topic = str(group.get("topic") or "").strip()
+            for question in group.get("questions") or []:
+                text = (
+                    question.get("text")
+                    if isinstance(question, dict)
+                    else question
+                )
+                text = str(text or "").strip()
+                if text:
+                    flattened.append({"text": text, "topic": topic})
+        if flattened:
+            return flattened
+
     ranked = state.get("ranked_questions") or []
     if ranked:
         return list(ranked)
@@ -338,34 +366,270 @@ async def questions_loader(state: AgentState, mcp_client) -> dict:
     )
 
 
-def questions_planner(state: AgentState) -> dict:
-    """Заглушка планировщика: план собеседования и ранжированные вопросы."""
-    logger.info("Вызвана нода: questions_planner")
-    raw_questions = state.get("raw_questions") or DEFAULT_RAW_QUESTIONS
-    interview_plan = {
-        "role_type": "technical",
-        "difficulty": "middle",
-        "question_categories": ["Python core", "ООП", "Базы данных"],
-        "estimated_duration_min": 15,
-        "rationale": "Заглушка плана мок-собеседования.",
-    }
-    ranked_questions = [
-        {
-            "text": str(question),
-            "topic": "python",
-            "difficulty": "middle",
-            "source": "vacancy_skills",
-        }
-        for question in raw_questions
+def _planner_context(state: AgentState):
+    """Собрать контекст требований для планировщика."""
+    role, level, skills, topics = _requirements_for_questions(state)
+    requirements = state.get("requirements") or {}
+    brief = state.get("interview_brief") or {}
+    has_requirements = bool(requirements) or bool(brief)
+
+    raw_total = (
+        requirements.get("total_questions")
+        or brief.get("total_questions")
+        or DEFAULT_TOTAL_QUESTIONS
+    )
+    try:
+        total = max(1, int(raw_total))
+    except (TypeError, ValueError):
+        total = DEFAULT_TOTAL_QUESTIONS
+    return role, level, skills, topics, has_requirements, total
+
+
+def _planner_documents(state: AgentState) -> list[dict]:
+    """Достать документы веб-поиска с непустым контентом."""
+    documents = state.get("question_documents") or []
+    return [
+        doc
+        for doc in documents
+        if isinstance(doc, dict) and str(doc.get("content") or "").strip()
     ]
-    print(f"[questions_planner] план: {interview_plan}")
+
+
+def _build_planner_user_content(
+    role: str,
+    level: str,
+    skills: list[str],
+    requirement_topics: list[str],
+    total: int,
+    documents: list[dict],
+    source: str,
+    user_input: str,
+) -> str:
+    """Сформировать пользовательский промпт с контекстом для плана."""
+    source_labels = {
+        "web": "материалы веб-поиска",
+        "requirements": "требования",
+        "llm_knowledge": "собственные знания LLM",
+    }
+    lines = [
+        f"Роль: {role or 'не указана'}",
+        f"Уровень: {level or 'не указан'}",
+        f"Нужно вопросов: {total}",
+        f"Навыки: {', '.join(skills) or 'не указаны'}",
+        f"Темы из требований: {', '.join(requirement_topics) or 'не указаны'}",
+        f"Запрос пользователя: {user_input or 'не указан'}",
+        f"Источник: {source_labels.get(source, source)}",
+        "",
+    ]
+
+    if documents:
+        lines.append("Материалы веб-поиска:")
+        for index, document in enumerate(documents, start=1):
+            title = str(document.get("title") or "Без названия").strip()
+            content = str(document.get("content") or "").strip()
+            if len(content) > MAX_PLANNER_DOCUMENT_CHARS:
+                content = content[:MAX_PLANNER_DOCUMENT_CHARS] + "..."
+            lines.extend(
+                [
+                    f"--- Документ {index}: {title} ---",
+                    content,
+                    "",
+                ]
+            )
+    elif source == "requirements":
+        lines.append(
+            "Материалы веб-поиска отсутствуют. "
+            "Сформируй вопросы на основе требований."
+        )
+    else:
+        lines.append(
+            "Материалы веб-поиска и требования отсутствуют. "
+            "Сформируй вопросы на основе собственных знаний."
+        )
+
+    return "\n".join(lines).strip()
+
+
+def _normalize_question_topics(
+    plan: dict,
+    target: int,
+) -> list[dict]:
+    """Привести темы и вопросы LLM к формату состояния."""
+    raw_topics = plan.get("topics") if isinstance(plan, dict) else []
+    topics_out: list[dict] = []
+    by_topic: dict[str, dict] = {}
+
+    for raw_topic in raw_topics or []:
+        if isinstance(raw_topic, QuestionTopic):
+            raw_topic = raw_topic.model_dump()
+        if not isinstance(raw_topic, dict):
+            continue
+
+        topic = str(raw_topic.get("topic") or "").strip() or "Общие вопросы"
+        questions: list[dict] = []
+        for raw_question in raw_topic.get("questions") or []:
+            text = (
+                raw_question.get("text")
+                if isinstance(raw_question, dict)
+                else raw_question
+            )
+            text = str(text or "").strip()
+            if text:
+                questions.append({"text": text})
+
+        if not questions:
+            continue
+        if topic in by_topic:
+            by_topic[topic]["questions"].extend(questions)
+        else:
+            group = {"topic": topic, "questions": questions}
+            by_topic[topic] = group
+            topics_out.append(group)
+
+    total = sum(len(group["questions"]) for group in topics_out)
+    while total > target:
+        index = max(
+            range(len(topics_out)),
+            key=lambda i: (len(topics_out[i]["questions"]), i),
+        )
+        topics_out[index]["questions"].pop()
+        total -= 1
+        if not topics_out[index]["questions"]:
+            topics_out.pop(index)
+
+    return topics_out
+
+
+def _planner_plan(
+    role: str,
+    level: str,
+    topics_out: list[dict],
+    source: str,
+    freshness_note: str,
+) -> dict:
+    """Собрать метаданные плана для состояния."""
+    return {
+        "role": role,
+        "level": level,
+        "topics": [group["topic"] for group in topics_out],
+        "total_questions": sum(
+            len(group["questions"]) for group in topics_out
+        ),
+        "questions_source": source,
+        "freshness_note": freshness_note,
+    }
+
+
+def questions_planner(state: AgentState) -> dict:
+    """Сформировать пул вопросов по темам и передать его interviewer."""
+    logger.info("Вызвана нода: questions_planner")
+    (
+        role,
+        level,
+        skills,
+        requirement_topics,
+        has_requirements,
+        requested_total,
+    ) = _planner_context(state)
+    documents = _planner_documents(state)
+    if documents:
+        source = "web"
+    elif has_requirements:
+        source = "requirements"
+    else:
+        source = "llm_knowledge"
+
+    freshness_note = (
+        LLM_KNOWLEDGE_NOTE if source == "llm_knowledge" else ""
+    )
+    user_content = _build_planner_user_content(
+        role,
+        level,
+        skills,
+        requirement_topics,
+        requested_total,
+        documents,
+        source,
+        str(state.get("user_input") or ""),
+    )
+    dialog = [
+        {"role": "system", "content": questions_planner_prompt},
+        {"role": "user", "content": user_content},
+    ]
+    model = state.get("models", {}).get("questions_planner", DEFAULT_MODEL)
+
+    try:
+        llm_result: LlmResponse = llm_call(
+            dialog, structure=QuestionsPlan, model=model
+        )
+    except Exception as exc:
+        logger.warning(
+            "questions_planner: LLM не сформировал план: %s", exc
+        )
+        empty_plan = _planner_plan(
+            role, level, [], source, freshness_note
+        )
+        return _base_update(
+            state,
+            freshness_note,
+            interview_plan=empty_plan,
+            questions_by_topic=[],
+            ranked_questions=[],
+            raw_questions=[],
+            current_question_idx=0,
+            current_follow_up_idx=0,
+        )
+
+    metrics = {
+        "input_tokens": llm_result.input_tokens,
+        "output_tokens": llm_result.output_tokens,
+        "price": llm_result.price,
+        "llm_elapsed_time": llm_result.elapsed_ms,
+    }
+    plan = llm_result.response
+    if isinstance(plan, QuestionsPlan):
+        plan = plan.model_dump()
+
+    topics_out = _normalize_question_topics(plan, requested_total)
+    ranked_questions = [
+        {"text": question["text"], "topic": group["topic"]}
+        for group in topics_out
+        for question in group["questions"]
+    ]
+    raw_questions = [question["text"] for question in ranked_questions]
+    actual_total = len(ranked_questions)
+
+    if not actual_total:
+        logger.warning(
+            "questions_planner: LLM не вернул ни одного вопроса"
+        )
+    elif actual_total < requested_total:
+        logger.warning(
+            "questions_planner: получено %d вопросов вместо %d",
+            actual_total,
+            requested_total,
+        )
+
+    interview_plan = _planner_plan(
+        role, level, topics_out, source, freshness_note
+    )
+    logger.info(
+        "questions_planner: тем=%d, вопросов=%d, источник=%s",
+        len(topics_out),
+        actual_total,
+        source,
+    )
+    message = freshness_note if source == "llm_knowledge" else ""
     return _base_update(
         state,
-        f"[stub] interview_plan: {interview_plan}",
+        message,
         interview_plan=interview_plan,
+        questions_by_topic=topics_out,
         ranked_questions=ranked_questions,
+        raw_questions=raw_questions,
         current_question_idx=0,
         current_follow_up_idx=0,
+        **metrics,
     )
 
 

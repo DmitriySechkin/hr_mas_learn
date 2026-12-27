@@ -59,6 +59,8 @@ copy .env.example .env    # Windows
 | `SUPERJOB_SECRET_KEY` | да | — |
 | `TAVILY_KEY_NEW` | да для `web_search` | — |
 | `DEFAULT_MODEL` | нет | `gpt-5.1` |
+| `LLM_TIMEOUT_SEC` | нет | `1800` |
+| `LLM_CONNECT_TIMEOUT_SEC` | нет | `60` |
 | `MCP_SERVER_HOST` | нет | `0.0.0.0` |
 | `MCP_SERVER_PORT` | нет | `8801` |
 

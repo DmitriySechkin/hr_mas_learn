@@ -93,6 +93,25 @@ class QuestionSelection(BaseModel):
     )
 
 
+class QuestionTopic(BaseModel):
+    """Тема мок-собеседования и вопросы по ней."""
+
+    topic: str = Field(description="Название темы.")
+    questions: list[str] = Field(
+        default_factory=list,
+        description="Вопросы по этой теме.",
+    )
+
+
+class QuestionsPlan(BaseModel):
+    """Пул вопросов мок-собеседования, разбитый по темам."""
+
+    topics: list[QuestionTopic] = Field(
+        default_factory=list,
+        description="Темы с вопросами.",
+    )
+
+
 class Question(BaseModel):
     """Вопрос мок-собеседования."""
 

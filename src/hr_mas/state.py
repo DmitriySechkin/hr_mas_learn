@@ -56,6 +56,7 @@ class AgentState(TypedDict):
     requirements: dict
     # 5 документов (title, url, content), отобранных веб-поиском для planner.
     question_documents: list[dict]
+    questions_by_topic: list[dict]
     raw_questions: list[str]
     ranked_questions: list[dict]
     interview_plan: dict

@@ -3,10 +3,15 @@
 import time
 from typing import Any
 
-from openai import OpenAI
+from openai import OpenAI, Timeout
 from pydantic import BaseModel
 
-from hr_mas.config import DEFAULT_MODEL, PRICING
+from hr_mas.config import (
+    DEFAULT_MODEL,
+    LLM_CONNECT_TIMEOUT_SEC,
+    LLM_TIMEOUT_SEC,
+    PRICING,
+)
 
 
 class LlmResponse(BaseModel):
@@ -62,7 +67,12 @@ def llm_call(
     Returns:
         LlmResponse с ответом, длительностью, токенами и ценой.
     """
-    openai_client = OpenAI()
+    openai_client = OpenAI(
+        timeout=Timeout(
+            LLM_TIMEOUT_SEC,
+            connect=LLM_CONNECT_TIMEOUT_SEC,
+        )
+    )
 
     if isinstance(input, str):
         dialog = [

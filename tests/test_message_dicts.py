@@ -13,6 +13,10 @@ for _path in (ROOT_DIR / "src", ROOT_DIR):
 
 from langgraph.graph.message import add_messages  # noqa: E402
 
+from hr_mas.config import (  # noqa: E402
+    LLM_CONNECT_TIMEOUT_SEC,
+    LLM_TIMEOUT_SEC,
+)
 from hr_mas.llm import llm_call  # noqa: E402
 from hr_mas.nodes.hitl import hitl_feedback  # noqa: E402
 from hr_mas.nodes.interview import interviewer  # noqa: E402
@@ -71,6 +75,30 @@ class LlmCallMessageFormatTest(unittest.TestCase):
         _, captured = self._call(dialog)
 
         self.assertEqual(captured["messages"], dialog)
+
+    def test_openai_client_uses_configured_timeouts(self):
+        class FakeCompletions:
+            def create(self, **kwargs):
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(content="ответ")
+                        )
+                    ],
+                    usage=SimpleNamespace(
+                        prompt_tokens=3, completion_tokens=2
+                    ),
+                )
+
+        fake_client = SimpleNamespace(
+            chat=SimpleNamespace(completions=FakeCompletions())
+        )
+        with patch("hr_mas.llm.OpenAI", return_value=fake_client) as openai_cls:
+            llm_call("Привет", model="fake-model")
+
+        timeout = openai_cls.call_args.kwargs["timeout"]
+        self.assertEqual(timeout.read, LLM_TIMEOUT_SEC)
+        self.assertEqual(timeout.connect, LLM_CONNECT_TIMEOUT_SEC)
 
 
 class NodeMessageFormatTest(unittest.TestCase):
