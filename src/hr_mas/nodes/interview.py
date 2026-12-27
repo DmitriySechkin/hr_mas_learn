@@ -1,14 +1,20 @@
-"""Узлы-заглушки ветки проведения мок-собеседования.
+"""Узлы ветки проведения мок-собеседования.
 
-На этом этапе реализован только основной граф ветки: узлы печатают
-человекочитаемые заглушки, читают ответы пользователя там, где это нужно,
-и заполняют соответствующие поля ``AgentState`` данными-заглушками.
-Реальные LLM-вызовы и загрузка требований/вопросов появятся позже.
+``questions_loader`` находит материалы через Tavily, отбирает 5 наиболее
+релевантных результатов с помощью LLM и извлекает их детальный контент.
+Остальные узлы пока остаются заглушками: печатают человекочитаемые
+сообщения, читают ответы пользователя там, где это нужно, и заполняют
+соответствующие поля ``AgentState`` данными-заглушками.
 """
 
+import json
 import logging
 import uuid
 
+from hr_mas.config import DEFAULT_MODEL
+from hr_mas.llm import LlmResponse, llm_call
+from hr_mas.prompts import questions_loader_select_prompt
+from hr_mas.schemas import QuestionSelection
 from hr_mas.state import AgentState
 
 logger = logging.getLogger(__name__)
@@ -21,6 +27,10 @@ DEFAULT_RAW_QUESTIONS = [
     "Чем list отличается от tuple?",
     "Как работает декоратор в Python?",
 ]
+
+QUESTIONS_SEARCH_LIMIT = 15
+QUESTIONS_SELECT_LIMIT = 5
+MAX_SELECTION_SNIPPET_CHARS = 2000
 
 COACH_ACTIONS = ("follow_up", "next", "skip_topic", "pause", "complete")
 
@@ -82,15 +92,249 @@ def _ranked_questions(state: AgentState) -> list[dict]:
     ]
 
 
-def questions_loader(state: AgentState) -> dict:
-    """Заглушка загрузчика сырых вопросов."""
+def _mcp_content_to_str(result) -> str:
+    """MCP возвращает list[Content] — склеиваем в одну строку."""
+    if isinstance(result, list):
+        parts = []
+        for item in result:
+            if hasattr(item, "text"):
+                parts.append(item.text)
+            elif isinstance(item, dict) and "text" in item:
+                parts.append(item["text"])
+            else:
+                parts.append(str(item))
+        return "\n".join(parts)
+    if hasattr(result, "text"):
+        return result.text
+    return str(result)
+
+
+async def _call_mcp_json(mcp_client, tool_name: str, arguments: dict) -> dict:
+    """Вызвать MCP-тул и распарсить его JSON-ответ."""
+    result = await mcp_client.call_mcp_tool(tool_name, arguments)
+    raw = _mcp_content_to_str(result).strip()
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"{tool_name} вернул не объект JSON")
+    return data
+
+
+def _requirements_for_questions(
+    state: AgentState,
+) -> tuple[str, str, list[str], list[str]]:
+    """Достать роль, уровень, навыки и темы из состояния."""
+    requirements = state.get("requirements") or {}
+    brief = state.get("interview_brief") or {}
+
+    def _as_list(value) -> list[str]:
+        if not value:
+            return []
+        if isinstance(value, (list, tuple, set)):
+            return [str(item) for item in value]
+        return [str(value)]
+
+    role = str(requirements.get("role") or brief.get("role") or "").strip()
+    level = str(requirements.get("level") or brief.get("level") or "").strip()
+    skills = _as_list(requirements.get("skills"))
+    topics = _as_list(requirements.get("topics"))
+    return role, level, skills, topics
+
+
+def _build_selection_user_content(
+    role: str,
+    level: str,
+    skills: list[str],
+    topics: list[str],
+    query: str,
+    results: list[dict],
+) -> str:
+    """Сформировать пользовательский промпт с кандидатами для отбора."""
+    lines = [
+        f"Роль: {role}",
+        f"Уровень: {level}",
+        f"Навыки: {', '.join(skills) or 'не указаны'}",
+        f"Темы: {', '.join(topics) or 'не указаны'}",
+        f"Поисковый запрос: {query}",
+        "",
+        "Результаты веб-поиска:",
+    ]
+    for index, item in enumerate(results, start=1):
+        content = str(item.get("content") or "").strip()
+        if len(content) > MAX_SELECTION_SNIPPET_CHARS:
+            content = content[:MAX_SELECTION_SNIPPET_CHARS] + "..."
+        lines.extend(
+            [
+                f"[{index}] {item.get('title') or 'Без названия'}",
+                f"URL: {item.get('url') or ''}",
+                content,
+                "",
+            ]
+        )
+    return "\n".join(lines).strip()
+
+
+def _select_search_results(
+    results: list[dict],
+    selected_indices,
+    limit: int = QUESTIONS_SELECT_LIMIT,
+) -> list[dict]:
+    """Оставить валидные выборы LLM и добрать недостающие до лимита."""
+    selected_positions: list[int] = []
+    for raw_index in selected_indices or []:
+        try:
+            position = int(raw_index) - 1
+        except (TypeError, ValueError):
+            continue
+        if (
+            0 <= position < len(results)
+            and position not in selected_positions
+        ):
+            selected_positions.append(position)
+        if len(selected_positions) >= limit:
+            break
+
+    if not selected_positions:
+        return []
+
+    target = min(limit, len(results))
+    if len(selected_positions) < target:
+        for position in range(len(results)):
+            if position not in selected_positions:
+                selected_positions.append(position)
+            if len(selected_positions) >= target:
+                break
+
+    return [results[position] for position in selected_positions]
+
+
+async def questions_loader(state: AgentState, mcp_client) -> dict:
+    """Найти 15 результатов Tavily, отобрать 5 LLM и извлечь их контент."""
     logger.info("Вызвана нода: questions_loader")
-    raw_questions = list(DEFAULT_RAW_QUESTIONS)
-    print(f"[questions_loader] вопросы: {raw_questions}")
+    role, level, skills, topics = _requirements_for_questions(state)
+    if not role or not level:
+        logger.warning(
+            "questions_loader: не указаны роль или уровень — пропускаю поиск"
+        )
+        return _base_update(state, "", question_documents=[])
+
+    query = f"{role} {level} interview questions"
+    logger.info("questions_loader: поиск вопросов: %s", query)
+    try:
+        search_data = await _call_mcp_json(
+            mcp_client,
+            "web_search",
+            {
+                "query": query,
+                "max_results": QUESTIONS_SEARCH_LIMIT,
+            },
+        )
+    except Exception as exc:
+        logger.warning("questions_loader: веб-поиск не выполнен: %s", exc)
+        return _base_update(state, "", question_documents=[])
+
+    results = [
+        item
+        for item in (search_data.get("results") or [])
+        if isinstance(item, dict)
+        and item.get("url")
+        and item.get("content")
+    ][:QUESTIONS_SEARCH_LIMIT]
+    if not results:
+        logger.warning("questions_loader: веб-поиск не вернул результатов")
+        return _base_update(state, "", question_documents=[])
+    logger.info(
+        "questions_loader: получено результатов поиска: %d", len(results)
+    )
+
+    dialog = [
+        {"role": "system", "content": questions_loader_select_prompt},
+        {
+            "role": "user",
+            "content": _build_selection_user_content(
+                role, level, skills, topics, query, results
+            ),
+        },
+    ]
+    model = state.get("models", {}).get("questions_loader", DEFAULT_MODEL)
+    try:
+        llm_result: LlmResponse = llm_call(
+            dialog, structure=QuestionSelection, model=model
+        )
+    except Exception as exc:
+        logger.warning(
+            "questions_loader: LLM не отобрал результаты: %s", exc
+        )
+        return _base_update(state, "", question_documents=[])
+
+    metrics = {
+        "input_tokens": llm_result.input_tokens,
+        "output_tokens": llm_result.output_tokens,
+        "price": llm_result.price,
+        "llm_elapsed_time": llm_result.elapsed_ms,
+    }
+    selection = llm_result.response
+    if isinstance(selection, QuestionSelection):
+        selection = selection.model_dump()
+    selected_indices = (
+        selection.get("selected_indices") if isinstance(selection, dict) else []
+    )
+    selected = _select_search_results(results, selected_indices or [])
+    if not selected:
+        logger.warning(
+            "questions_loader: LLM не вернул валидных номеров результатов"
+        )
+        return _base_update(state, "", question_documents=[], **metrics)
+
+    urls = [item["url"] for item in selected]
+    logger.info("questions_loader: LLM выбрал URL: %s", urls)
+    try:
+        extract_data = await _call_mcp_json(
+            mcp_client, "web_extract", {"urls": urls}
+        )
+    except Exception as exc:
+        logger.warning("questions_loader: extract не выполнен: %s", exc)
+        return _base_update(state, "", question_documents=[], **metrics)
+
+    extracted: dict[str, dict] = {}
+    for item in extract_data.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url") or ""
+        content = (item.get("content") or "").strip()
+        if url and content:
+            extracted[url] = {
+                "content": content,
+                "title": item.get("title") or "",
+            }
+
+    documents = []
+    for item in selected:
+        url = item.get("url") or ""
+        found = extracted.get(url)
+        if not found:
+            continue
+        documents.append(
+            {
+                "title": item.get("title") or found.get("title") or "",
+                "url": url,
+                "content": found["content"],
+            }
+        )
+
+    if not documents:
+        logger.warning(
+            "questions_loader: extract не вернул детальный контент"
+        )
+    else:
+        logger.info(
+            "questions_loader: получено документов: %d", len(documents)
+        )
+
     return _base_update(
         state,
-        f"[stub] raw_questions: {raw_questions}",
-        raw_questions=raw_questions,
+        "",
+        question_documents=documents,
+        **metrics,
     )
 
 

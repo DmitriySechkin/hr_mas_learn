@@ -54,6 +54,8 @@ class AgentState(TypedDict):
     requirements_iterations: int
     interview_brief: dict
     requirements: dict
+    # 5 документов (title, url, content), отобранных веб-поиском для planner.
+    question_documents: list[dict]
     raw_questions: list[str]
     ranked_questions: list[dict]
     interview_plan: dict

@@ -30,6 +30,7 @@ SEARCH_TTL_SEC = 1800
 MAX_CACHED_SEARCHES = 100
 TAVILY_TIMEOUT = 30
 MAX_WEB_RESULTS = 20
+MAX_EXTRACT_URLS = 20
 
 mcp_server_host = os.environ.get("MCP_SERVER_HOST", "0.0.0.0")
 mcp_server_port = int(os.environ.get("MCP_SERVER_PORT", "8801"))
@@ -514,6 +515,33 @@ async def get_catalogues(search: Optional[str] = None) -> dict[str, Any]:
     return {"total": len(catalogues), "catalogues": catalogues}
 
 
+_tavily_client: AsyncTavilyClient | None = None
+_tavily_client_key: str | None = None
+
+
+async def _get_tavily_client(api_key: str) -> AsyncTavilyClient:
+    """Вернуть переиспользуемый клиент Tavily.
+
+    Клиент создаётся один раз на время жизни MCP-сервера и пересоздаётся
+    только при смене ключа.
+    """
+    global _tavily_client, _tavily_client_key
+    if _tavily_client is not None and _tavily_client_key == api_key:
+        return _tavily_client
+
+    previous_client = _tavily_client
+    _tavily_client = AsyncTavilyClient(api_key=api_key)
+    _tavily_client_key = api_key
+
+    if previous_client is not None:
+        try:
+            await previous_client.close()
+        except Exception:
+            logger.warning("Не удалось закрыть старый клиент Tavily", exc_info=True)
+
+    return _tavily_client
+
+
 @mcp.tool()
 async def web_search(
     query: str,
@@ -527,6 +555,7 @@ async def web_search(
 
     Используй, когда нужны свежие данные, которых нет в базе знаний:
     требования к вакансиям, вопросы для собеседования, новости технологий.
+    Для детального контента найденных страниц передай их url в web_extract.
 
     Args:
         query: поисковый запрос.
@@ -544,7 +573,7 @@ async def web_search(
         raise RuntimeError("TAVILY_KEY_NEW не задан")
 
     max_results = max(1, min(int(max_results), MAX_WEB_RESULTS))
-    client = AsyncTavilyClient(api_key=api_key)
+    client = await _get_tavily_client(api_key)
     try:
         response = await client.search(
             query=query,
@@ -563,8 +592,6 @@ async def web_search(
             f"Ошибка Tavily web_search ({detail}). "
             "Проверьте ключ TAVILY_KEY_NEW и доступ к api.tavily.com."
         ) from exc
-    finally:
-        await client.close()
 
     results = []
     seen_content = set()
@@ -589,6 +616,68 @@ async def web_search(
         "query": query,
         "total": len(results),
         "results": results,
+    }
+
+
+@mcp.tool()
+async def web_extract(
+    urls: list[str],
+    extract_depth: Literal["basic", "advanced"] = "advanced",
+    format: Literal["markdown", "text"] = "markdown",
+) -> dict[str, Any]:
+    """Извлечь детальный контент страниц по URL через Tavily extract.
+
+    Используй после web_search, чтобы получить полный текст выбранных
+    страниц, а не только краткие сниппеты.
+
+    Args:
+        urls: список URL страниц (до 20 за один вызов).
+        extract_depth: "basic" — быстрее, "advanced" — полнее.
+        format: формат контента — markdown или text.
+
+    Returns:
+        dict: total, results[{url, title, content}], failed_results.
+    """
+    api_key = os.environ.get("TAVILY_KEY_NEW") or os.environ.get("TAVILY_API_KEY")
+    if not api_key:
+        raise RuntimeError("TAVILY_KEY_NEW не задан")
+
+    urls = [url for url in (urls or []) if url][:MAX_EXTRACT_URLS]
+    if not urls:
+        raise RuntimeError("Не переданы URL для web_extract")
+
+    client = await _get_tavily_client(api_key)
+    try:
+        response = await client.extract(
+            urls=urls,
+            extract_depth=extract_depth,
+            format=format,
+            timeout=TAVILY_TIMEOUT,
+        )
+    except Exception as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        raise RuntimeError(
+            f"Ошибка Tavily web_extract ({detail}). "
+            "Проверьте ключ TAVILY_KEY_NEW и доступ к api.tavily.com."
+        ) from exc
+
+    results = []
+    for item in response.get("results") or []:
+        content = (item.get("raw_content") or item.get("content") or "").strip()
+        if not content:
+            continue
+        results.append(
+            {
+                "url": item.get("url") or "",
+                "title": item.get("title") or "",
+                "content": content,
+            }
+        )
+
+    return {
+        "total": len(results),
+        "results": results,
+        "failed_results": response.get("failed_results") or [],
     }
 
 

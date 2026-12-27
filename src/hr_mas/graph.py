@@ -165,6 +165,9 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
     async def requirements_tools_node(state: AgentState) -> dict:
         return await requirements_tools(state, runtime.mcp_client)
 
+    async def questions_loader_node(state: AgentState) -> dict:
+        return await questions_loader(state, runtime.mcp_client)
+
     def reviewer_node(state: AgentState) -> dict:
         return reviewer(state)
 
@@ -180,7 +183,7 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
     builder.add_node("requirements_agent", requirements_agent_node)
     builder.add_node("requirements_tools", requirements_tools_node)
     builder.add_node("requirements_finalize", requirements_finalize)
-    builder.add_node("questions_loader", questions_loader)
+    builder.add_node("questions_loader", questions_loader_node)
     builder.add_node("questions_planner", questions_planner)
     builder.add_node("interviewer", interviewer)
     builder.add_node("answer_evaluator", answer_evaluator)

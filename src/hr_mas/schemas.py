@@ -84,6 +84,15 @@ class Requirements(BaseModel):
     topics: list[str] = []
 
 
+class QuestionSelection(BaseModel):
+    """Выбор наиболее релевантных результатов веб-поиска для вопросов."""
+
+    selected_indices: list[int] = Field(
+        default_factory=list,
+        description="Номера выбранных результатов поиска (нумерация с 1).",
+    )
+
+
 class Question(BaseModel):
     """Вопрос мок-собеседования."""
 
