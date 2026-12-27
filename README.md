@@ -459,6 +459,29 @@ configure_logging()
 Все девять схем передаются в один вызов LLM, поэтому агент сам комбинирует
 инструменты (например, `search_vacancies` → `salary_stats`).
 
+## Checkpointer (снимки состояния графа)
+
+Граф компилируется с `AsyncSqliteSaver` (`langgraph-checkpoint-sqlite`): после
+каждого шага состояние сохраняется в ту же SQLite-БД `data/sessions.db`, что и
+итоговые отчёты интервью (таблицы `checkpoints` и `writes`). БД создаётся
+автоматически и в git не попадает. При вызове графа с checkpointer нужен
+`thread_id`; каждый отдельный прогон должен получать свой:
+
+```python
+from hr_mas.checkpoint import open_checkpointer
+from hr_mas.graph import build_graph
+
+async with open_checkpointer() as checkpointer:
+    graph = build_graph(runtime, checkpointer)
+    final = await graph.ainvoke(
+        initial_state,
+        {"configurable": {"thread_id": "session-1"}},
+    )
+```
+
+`scripts/run_demo.py` и `scripts/run_metrics.py` уже открывают checkpointer и
+передают `thread_id`; в ноутбуке соединение с БД создаётся явно.
+
 ## Особенности
 
 - `scripts/*` добавляют `src/` в `sys.path`, поэтому `pyproject.toml` менять не

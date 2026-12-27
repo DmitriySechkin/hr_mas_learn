@@ -8,6 +8,7 @@
 import asyncio
 import logging
 import sys
+import uuid
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -20,6 +21,7 @@ for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(errors="replace")
 
+from hr_mas.checkpoint import open_checkpointer  # noqa: E402
 from hr_mas.graph import build_graph  # noqa: E402
 from hr_mas.logging_config import configure_logging  # noqa: E402
 from hr_mas.runtime import runtime  # noqa: E402
@@ -32,7 +34,6 @@ async def main() -> None:
     configure_logging()
     await runtime.start()
     try:
-        graph = build_graph(runtime)
         initial_state = {
             "user_input": "Какие зарплаты в среднем в категории it разработки в Москве?",
             "messages": [],
@@ -59,7 +60,10 @@ async def main() -> None:
             "final_answer_forced": False,
             "completion_status": "",
         }
-        final = await graph.ainvoke(initial_state)
+        config = {"configurable": {"thread_id": uuid.uuid4().hex}}
+        async with open_checkpointer() as checkpointer:
+            graph = build_graph(runtime, checkpointer)
+            final = await graph.ainvoke(initial_state, config)
         logger.info("%s", final["final_answer"])
         logger.info("tools: %s", final["tool_trace"])
         logger.info(

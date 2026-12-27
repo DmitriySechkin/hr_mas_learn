@@ -14,7 +14,6 @@ import re
 import sqlite3
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 
 from hr_mas.config import DEFAULT_MODEL
 from hr_mas.llm import LlmResponse, llm_call
@@ -32,6 +31,7 @@ from hr_mas.schemas import (
     QuestionTopic,
 )
 from hr_mas.state import AgentState
+from hr_mas.storage import SESSIONS_DB_PATH
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +73,6 @@ DEFAULT_TOTAL_QUESTIONS = 7
 MAX_PLANNER_DOCUMENT_CHARS = 6000
 MAX_REPORT_ANSWER_CHARS = 2000
 MAX_REPORT_REASONING_CHARS = 500
-SESSIONS_DB_PATH = Path("data/sessions.db")
 LLM_KNOWLEDGE_NOTE = (
     "Вопросы сформированы на основе собственных знаний LLM, "
     "без актуальных обновлений."

@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+import uuid
 
 from langgraph.graph.state import CompiledStateGraph
 
@@ -97,7 +98,12 @@ async def run_task(task: dict, models: dict[str, str]) -> dict:
         "completion_status": "",
     }
     t0 = time.perf_counter()
-    final_state = await graph.ainvoke(initial_state)
+    # У каждого прогона свой thread_id, иначе checkpointer подхватит
+    # состояние предыдущей задачи с тем же идентификатором.
+    config = {
+        "configurable": {"thread_id": f"{task['id']}-{uuid.uuid4().hex}"}
+    }
+    final_state = await graph.ainvoke(initial_state, config)
     agent_ms = int((time.perf_counter() - t0) * 1000)
 
     return {

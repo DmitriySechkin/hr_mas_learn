@@ -1,5 +1,6 @@
 """Сборка LangGraph-графа HR-агента."""
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
@@ -146,7 +147,10 @@ def route_after_coach(state: AgentState) -> str:
     return action if action in COACH_ACTIONS else "complete"
 
 
-def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
+def build_graph(
+    runtime: AppRuntime,
+    checkpointer: BaseCheckpointSaver | None = None,
+) -> CompiledStateGraph:
     """Собрать и скомпилировать граф HR-агента.
 
     Ноды создаются как замыкания над переданным ``runtime``: модули нод не
@@ -154,6 +158,10 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
 
     Args:
         runtime: запущенный ``AppRuntime`` (нужны ``openai_tools`` и ``mcp_client``).
+        checkpointer: хранилище снимков состояний (например,
+            ``AsyncSqliteSaver`` из ``hr_mas.checkpoint.open_checkpointer``).
+            Если передан, при вызове графа нужно указать
+            ``{"configurable": {"thread_id": ...}}``.
 
     Returns:
         Скомпилированный граф LangGraph.
@@ -268,4 +276,4 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
         {"vacancy_agent": "vacancy_agent", END: END},
     )
 
-    return builder.compile()
+    return builder.compile(checkpointer=checkpointer)

@@ -28,6 +28,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 import pandas as pd  # noqa: E402
 
+from hr_mas.checkpoint import open_checkpointer  # noqa: E402
 from hr_mas.graph import build_graph  # noqa: E402
 from hr_mas.logging_config import configure_logging  # noqa: E402
 from hr_mas.metrics.runner import (  # noqa: E402
@@ -197,11 +198,12 @@ async def main(n_configs: int | None, concurrency: int, judge_model: str) -> Non
 
     await runtime.start()
     try:
-        graph = build_graph(runtime)
-        bind_graph(graph)
-        all_rows = await run_all_configs_async(
-            configs, max_concurrency=concurrency, judge_model=judge_model
-        )
+        async with open_checkpointer() as checkpointer:
+            graph = build_graph(runtime, checkpointer)
+            bind_graph(graph)
+            all_rows = await run_all_configs_async(
+                configs, max_concurrency=concurrency, judge_model=judge_model
+            )
     finally:
         await runtime.aclose()
         runtime.stop()
