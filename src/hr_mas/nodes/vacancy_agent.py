@@ -46,6 +46,7 @@ def vacancy_agent(state: AgentState, openai_tools: list[dict]) -> dict:
         ``acl_history_review`` с новым ``request``, а также признаки
         ``force_final_answer`` / ``final_answer_forced``.
     """
+    logger.info("Вызвана нода: vacancy_agent")
     review_history: list[FipaACLProtoMsg] = list(
         state.get("acl_history_review") or []
     )

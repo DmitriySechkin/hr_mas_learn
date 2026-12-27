@@ -28,6 +28,7 @@ def _content_to_str(result) -> str:
 
 async def vacancy_tools(state: AgentState, mcp_client) -> dict:
     """Выполняет tool_calls из последнего assistant-сообщения."""
+    logger.info("Вызвана нода: vacancy_tools")
     last_msg = to_openai_messages(state.get("messages"))[-1]
     tool_calls = last_msg.get("tool_calls") or []
     new_messages: list[dict] = []

@@ -9,6 +9,7 @@ logger = logging.getLogger(__name__)
 
 def hitl_feedback(state: AgentState) -> dict:
     """Задать пользователю уточняющий вопрос и добавить ответ в историю."""
+    logger.info("Вызвана нода: hitl_feedback")
     question = state.get("clarification_question") or "Уточните запрос:"
 
     logger.info("\n%s", question)

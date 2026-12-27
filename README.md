@@ -57,6 +57,7 @@ copy .env.example .env    # Windows
 | `OPENAI_API_KEY` | да | — |
 | `OPENAI_BASE_URL` | нет | `https://litellm.standard-data.ru/v1` |
 | `SUPERJOB_SECRET_KEY` | да | — |
+| `TAVILY_KEY_NEW` | да для `web_search` | — |
 | `DEFAULT_MODEL` | нет | `gpt-5.1` |
 | `MCP_SERVER_HOST` | нет | `0.0.0.0` |
 | `MCP_SERVER_PORT` | нет | `8801` |
@@ -228,7 +229,7 @@ hr_mas/
 │   ├── nodes/              # router, hitl, vacancy_agent, vacancy_tools, reviewer
 │   └── metrics/            # test_set, evaluator (judge), runner
 ├── mcp_server/
-│   ├── server.py           # MCP-сервер SuperJob (7 инструментов)
+│   ├── server.py           # MCP-сервер: 7 инструментов SuperJob + web_search (Tavily)
 │   └── client.py           # MCPClient + конвертация тулов в OpenAI chat tools
 ├── scripts/
 │   ├── run_demo.py         # один запрос через CLI
@@ -421,7 +422,7 @@ summary     = pd.read_csv(run_dir / "metrics_summary.csv")
 | Оркестрация агентов | **LangGraph 1.2.4** (`StateGraph`, условные рёбра, `CompiledStateGraph`) | граф узлов, общее состояние, ветвления и циклы |
 | Контролируемая генерация | **openai ≥ 2.54** (`beta.chat.completions.parse`) + **Pydantic ≥ 2.14** | structured output: `RouterFormat`, `ReviewFormat`, `JudgeFormat` |
 | LLM | OpenAI-совместимый API (`litellm.standard-data.ru`): `gpt-5.1`, `gpt-5.2`, `gpt-4o`, `gpt-4o-mini` | все вызовы моделей; тарифы — `src/hr_mas/config.py::PRICING` |
-| MCP | **mcp[cli] < 2**: `FastMCP`-сервер + `ClientSession` / `streamable_http` | 7 инструментов SuperJob, доступных LLM |
+| MCP | **mcp[cli] < 2**: `FastMCP`-сервер + `ClientSession` / `streamable_http` | 7 инструментов SuperJob + `web_search` (Tavily), доступных LLM |
 | Внешние данные | **SuperJob API 2.0** (`api.superjob.ru/2.0`) через **aiohttp** | вакансии, зарплаты, города, опыт, отрасли |
 | Данные и отчёты | **pandas** | таблицы экспериментов, сводки, CSV |
 | Конфигурация | **python-dotenv** | `.env` → `src/hr_mas/config.py` |
@@ -447,9 +448,12 @@ configure_logging()
 
 `search_vacancies` (в т.ч. `catalogue_id` / `catalogue_ids`, `no_agreement`),
 `salary_stats`, `city_stats`, `experience_stats`, `profession_stats`,
-`get_vacancy_details`, `get_catalogues`.
+`get_vacancy_details`, `get_catalogues`, `web_search`.
 
-Все семь схем передаются в один вызов LLM, поэтому агент сам комбинирует
+`web_search` — веб-поиск через Tavily (`query`, `max_results`, `search_depth`,
+`topic`, `include_domains`, `exclude_domains`); ключ — `TAVILY_KEY_NEW`.
+
+Все восемь схем передаются в один вызов LLM, поэтому агент сам комбинирует
 инструменты (например, `search_vacancies` → `salary_stats`).
 
 ## Особенности

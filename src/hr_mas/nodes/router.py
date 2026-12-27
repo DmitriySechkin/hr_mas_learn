@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 def router(state: AgentState) -> dict:
     """Router: classify intent + decide HITL."""
-    logger.info("Выполнение маршрутизации запроса")
+    logger.info("Вызвана нода: router")
     history = state.get("messages") or []
     # Первый вход: кладём запрос пользователя в краткосрочную память.
     # Повторный вход (после HITL) ничего не добавляет — история уже есть.

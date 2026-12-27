@@ -52,6 +52,7 @@ def reviewer(state: AgentState) -> dict:
         ``review_round``, ``review_verdict``, ``completion_status`` и метрики
         вызова LLM.
     """
+    logger.info("Вызвана нода: reviewer")
     history: list[FipaACLProtoMsg] = list(state.get("acl_history_review") or [])
     # Ревьюер сверяет числа и выводы аналитика с первичными результатами
     # инструментов. Блок добавляется в system-сообщение, не меняя протокол

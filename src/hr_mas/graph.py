@@ -4,7 +4,11 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from hr_mas.acl import last_review_message
-from hr_mas.limits import MAX_ANALITYC_ITERATIONS, MAX_REVIEW_ROUNDS
+from hr_mas.limits import (
+    MAX_ANALITYC_ITERATIONS,
+    MAX_REQUIREMENTS_ITERATIONS,
+    MAX_REVIEW_ROUNDS,
+)
 from hr_mas.nodes.hitl import hitl_feedback
 from hr_mas.nodes.interview import (
     COACH_ACTIONS,
@@ -14,9 +18,13 @@ from hr_mas.nodes.interview import (
     interviewer,
     questions_loader,
     questions_planner,
-    requirements_loader,
     session_save,
     smalltalk,
+)
+from hr_mas.nodes.requirements import (
+    requirements_agent,
+    requirements_finalize,
+    requirements_tools,
 )
 from hr_mas.nodes.reviewer import reviewer
 from hr_mas.nodes.router import router
@@ -82,10 +90,9 @@ def route_by_intent(state: AgentState) -> str:
 
     Уточнение сохраняем прежним: при ``need_clarification`` и
     доступном HITL идём в ``hitl_feedback``. Запросы на собеседование
-    уходят сразу в загрузчик требований, smalltalk — в отдельную заглушку,
-    остальное
-    (аналитика вакансий и пока не реализованная помощь с резюме) — в
-    прежнюю ветку ``vacancy_agent``.
+    уходят в ReAct-агента сбора требований, smalltalk — в отдельную заглушку,
+    остальное (аналитика вакансий и пока не реализованная помощь с резюме) —
+    в прежнюю ветку ``vacancy_agent``.
     """
     hitl_number = state.get("hitl_number", -1)
     if hitl_number is None:
@@ -96,10 +103,29 @@ def route_by_intent(state: AgentState) -> str:
 
     query_type = state.get("query_type")
     if query_type == RouterType.interview or query_type == RouterType.interview.value:
-        return "requirements_loader"
+        return "requirements_agent"
     if query_type == RouterType.hitl or query_type == RouterType.hitl.value:
         return "smalltalk"
     return "vacancy_agent"
+
+
+def route_after_requirements_agent(state: AgentState) -> str:
+    """После requirements_agent: в tools (если есть tool_calls) или в finalize."""
+    messages = state.get("messages") or []
+    if messages:
+        last = messages[-1]
+        if isinstance(last, dict):
+            role = last.get("role")
+            tool_calls = last.get("tool_calls")
+        else:
+            role = getattr(last, "type", None)
+            tool_calls = getattr(last, "tool_calls", None)
+        if role in ("assistant", "ai") and tool_calls:
+            iterations = int(state.get("requirements_iterations") or 0)
+            if iterations < MAX_REQUIREMENTS_ITERATIONS:
+                return "tools"
+            return "finalize"
+    return "finalize"
 
 
 def route_after_coach(state: AgentState) -> str:
@@ -133,6 +159,12 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
     async def vacancy_tools_node(state: AgentState) -> dict:
         return await vacancy_tools(state, runtime.mcp_client)
 
+    def requirements_agent_node(state: AgentState) -> dict:
+        return requirements_agent(state, runtime.openai_tools)
+
+    async def requirements_tools_node(state: AgentState) -> dict:
+        return await requirements_tools(state, runtime.mcp_client)
+
     def reviewer_node(state: AgentState) -> dict:
         return reviewer(state)
 
@@ -143,9 +175,11 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
     builder.add_node("vacancy_tools", vacancy_tools_node)
     builder.add_node("reviewer", reviewer_node)
 
-    # Ветка проведения мок-собеседования (пока узлы-заглушки).
+    # Ветка проведения мок-собеседования.
     builder.add_node("smalltalk", smalltalk)
-    builder.add_node("requirements_loader", requirements_loader)
+    builder.add_node("requirements_agent", requirements_agent_node)
+    builder.add_node("requirements_tools", requirements_tools_node)
+    builder.add_node("requirements_finalize", requirements_finalize)
     builder.add_node("questions_loader", questions_loader)
     builder.add_node("questions_planner", questions_planner)
     builder.add_node("interviewer", interviewer)
@@ -160,7 +194,7 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
         route_by_intent,
         {
             "hitl_feedback": "hitl_feedback",
-            "requirements_loader": "requirements_loader",
+            "requirements_agent": "requirements_agent",
             "vacancy_agent": "vacancy_agent",
             "smalltalk": "smalltalk",
         },
@@ -169,7 +203,17 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
     builder.add_edge("hitl_feedback", "router")
     builder.add_edge("smalltalk", END)
 
-    builder.add_edge("requirements_loader", "questions_loader")
+    builder.add_conditional_edges(
+        "requirements_agent",
+        route_after_requirements_agent,
+        {
+            "tools": "requirements_tools",
+            "finalize": "requirements_finalize",
+        },
+    )
+    builder.add_edge("requirements_tools", "requirements_agent")
+    builder.add_edge("requirements_finalize", "questions_loader")
+
     builder.add_edge("questions_loader", "questions_planner")
     builder.add_edge("questions_planner", "interviewer")
     builder.add_edge("interviewer", "answer_evaluator")

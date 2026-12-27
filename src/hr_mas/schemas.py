@@ -74,6 +74,16 @@ class InterviewPlan(BaseModel):
     rationale: str
 
 
+class Requirements(BaseModel):
+    """Требования для мок-собеседования, собранные по диалогу и вакансиям."""
+
+    role: str
+    level: Literal["junior", "middle", "senior"]
+    total_questions: int = 7
+    skills: list[str] = []
+    topics: list[str] = []
+
+
 class Question(BaseModel):
     """Вопрос мок-собеседования."""
 

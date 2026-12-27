@@ -5,3 +5,5 @@
 MAX_ANALITYC_ITERATIONS = 10
 # 2 раунда ревью = 1 попытка ревизии: request → refuse → revised request → agree.
 MAX_REVIEW_ROUNDS = 2
+# Максимум раундов ReAct-агента сбора требований для мок-собеседования.
+MAX_REQUIREMENTS_ITERATIONS = 5

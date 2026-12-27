@@ -51,6 +51,8 @@ class AgentState(TypedDict):
     completion_status: str
 
     # ── Ветка проведения мок-собеседования ────────────────────────────
+    requirements_iterations: int
+    interview_brief: dict
     requirements: dict
     raw_questions: list[str]
     ranked_questions: list[dict]

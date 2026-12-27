@@ -1,6 +1,7 @@
-"""MCP-сервер для API SuperJob (api.superjob.ru/2.0/vacancies/).
+"""MCP-сервер: API SuperJob и веб-поиск Tavily.
 
-Требует ключ SUPERJOB_SECRET_KEY (переменная окружения, файл .env).
+Требует ключи SUPERJOB_SECRET_KEY и TAVILY_KEY_NEW (переменные окружения,
+файл .env).
 """
 
 import asyncio
@@ -10,10 +11,14 @@ import statistics
 import time
 import uuid
 from collections import OrderedDict
-from typing import Any, Optional
+from typing import Any, Literal, Optional
+from dotenv import load_dotenv
+
+load_dotenv()
 
 import aiohttp
 from mcp.server.fastmcp import FastMCP
+from tavily import AsyncTavilyClient
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +28,8 @@ RATE_LIMIT_PER_MIN = 120
 REQUEST_TIMEOUT = 30
 SEARCH_TTL_SEC = 1800
 MAX_CACHED_SEARCHES = 100
+TAVILY_TIMEOUT = 30
+MAX_WEB_RESULTS = 20
 
 mcp_server_host = os.environ.get("MCP_SERVER_HOST", "0.0.0.0")
 mcp_server_port = int(os.environ.get("MCP_SERVER_PORT", "8801"))
@@ -505,6 +512,84 @@ async def get_catalogues(search: Optional[str] = None) -> dict[str, Any]:
             )
 
     return {"total": len(catalogues), "catalogues": catalogues}
+
+
+@mcp.tool()
+async def web_search(
+    query: str,
+    max_results: int = 5,
+    search_depth: Literal["basic", "advanced"] = "advanced",
+    topic: Literal["general", "news", "finance"] = "general",
+    include_domains: Optional[list[str]] = None,
+    exclude_domains: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Поиск актуальной информации в интернете через Tavily.
+
+    Используй, когда нужны свежие данные, которых нет в базе знаний:
+    требования к вакансиям, вопросы для собеседования, новости технологий.
+
+    Args:
+        query: поисковый запрос.
+        max_results: сколько результатов вернуть (1-20).
+        search_depth: "basic" — быстрее, "advanced" — качественнее и подробнее.
+        topic: тематика поиска.
+        include_domains: искать только на этих доменах.
+        exclude_domains: исключить эти домены.
+
+    Returns:
+        dict: query, total, results[{title, url, content, score}].
+    """
+    api_key = os.environ.get("TAVILY_KEY_NEW") or os.environ.get("TAVILY_API_KEY")
+    if not api_key:
+        raise RuntimeError("TAVILY_KEY_NEW не задан")
+
+    max_results = max(1, min(int(max_results), MAX_WEB_RESULTS))
+    client = AsyncTavilyClient(api_key=api_key)
+    try:
+        response = await client.search(
+            query=query,
+            max_results=max_results,
+            search_depth=search_depth,
+            topic=topic,
+            include_raw_content=False,
+            include_answer=False,
+            timeout=TAVILY_TIMEOUT,
+            **({"include_domains": include_domains} if include_domains else {}),
+            **({"exclude_domains": exclude_domains} if exclude_domains else {}),
+        )
+    except Exception as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        raise RuntimeError(
+            f"Ошибка Tavily web_search ({detail}). "
+            "Проверьте ключ TAVILY_KEY_NEW и доступ к api.tavily.com."
+        ) from exc
+    finally:
+        await client.close()
+
+    results = []
+    seen_content = set()
+    for item in response.get("results") or []:
+        content = (item.get("content") or "").strip()
+        if not content:
+            continue
+        normalized = " ".join(content.split()).casefold()
+        if normalized in seen_content:
+            continue
+        seen_content.add(normalized)
+        results.append(
+            {
+                "title": item.get("title") or "",
+                "url": item.get("url") or "",
+                "content": content,
+                "score": item.get("score"),
+            }
+        )
+
+    return {
+        "query": query,
+        "total": len(results),
+        "results": results,
+    }
 
 
 def run_server() -> None:
