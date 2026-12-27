@@ -2,8 +2,6 @@
 
 import logging
 
-from langchain_core.messages import HumanMessage, SystemMessage
-
 from hr_mas.acl import (
     REVIEWER_NAME,
     USER_NAME,
@@ -15,6 +13,7 @@ from hr_mas.acl import (
 from hr_mas.config import DEFAULT_MODEL
 from hr_mas.limits import MAX_ANALITYC_ITERATIONS
 from hr_mas.llm import LlmResponse, llm_call
+from hr_mas.messages import to_openai_messages
 from hr_mas.prompts import (
     vacancy_agent_forced_final_prompt,
     vacancy_agent_prompt,
@@ -31,8 +30,9 @@ def vacancy_agent(state: AgentState, openai_tools: list[dict]) -> dict:
     На первом входе в ``acl_history_review`` кладётся запрос пользователя
     (``inform``). Финальный ответ уходит ревьюеру как ``request``. На
     повторном входе после ``refuse`` история общения с ревьюером добавляется
-    в диалог сообщениями ``AIMessage`` (пользователь — ``HumanMessage``,
-    вид ``«sender: content»``), а в system prompt — инструкция переписать ответ.
+    в диалог dict-сообщениями с ``role="assistant"`` (пользователь — с
+    ``role="user"``, вид ``«sender: content»``), а в system prompt —
+    инструкция переписать ответ.
     После исчерпания ``MAX_ANALITYC_ITERATIONS`` включается вынужденный
     финальный проход: ``llm_call`` вызывается без ``tools``, а ответ также
     отправляется ревьюеру.
@@ -62,11 +62,14 @@ def vacancy_agent(state: AgentState, openai_tools: list[dict]) -> dict:
     forced = bool(state.get("force_final_answer")) or (
         int(state.get("analityc_iterations") or 0) >= MAX_ANALITYC_ITERATIONS
     )
-    system = SystemMessage(
-        content=_build_system_prompt(bool(review_context), forced=forced)
-    )
+    system = {
+        "role": "system",
+        "content": _build_system_prompt(bool(review_context), forced=forced),
+    }
 
-    context = state["messages"] or [HumanMessage(content=state["user_input"])]
+    context = to_openai_messages(state.get("messages")) or [
+        {"role": "user", "content": state["user_input"]}
+    ]
 
     dialog = [
         system,
@@ -117,7 +120,7 @@ def vacancy_agent(state: AgentState, openai_tools: list[dict]) -> dict:
         )
 
     return {
-        "messages": state["messages"] + [assistant_msg],
+        "messages": [assistant_msg],
         "input_tokens": response.input_tokens,
         "output_tokens": response.output_tokens,
         "price": response.price,

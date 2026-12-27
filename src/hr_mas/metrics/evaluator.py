@@ -1,6 +1,5 @@
 """Оценка качества ответов: tool accuracy и LLM-judge."""
 
-from langchain_core.messages import SystemMessage
 from pydantic import BaseModel, Field
 
 from hr_mas.llm import LlmResponse, llm_call
@@ -54,13 +53,14 @@ def evaluate_answer(
 ) -> tuple[int, str]:
     """LLM-judge: возвращает (score 0/1, reasoning)."""
     dialog = [
-        SystemMessage(
-            content=JUDGE_PROMPT.format(
+        {
+            "role": "system",
+            "content": JUDGE_PROMPT.format(
                 query=task["query"],
                 reference=task["reference"],
                 answer=answer or "(пустой ответ)",
-            )
-        )
+            ),
+        }
     ]
     resp: LlmResponse = llm_call(dialog, structure=JudgeFormat, model=judge_model)
     return resp.response["score"], resp.response["reasoning"]

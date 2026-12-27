@@ -6,11 +6,24 @@ from langgraph.graph.state import CompiledStateGraph
 from hr_mas.acl import last_review_message
 from hr_mas.limits import MAX_ANALITYC_ITERATIONS, MAX_REVIEW_ROUNDS
 from hr_mas.nodes.hitl import hitl_feedback
+from hr_mas.nodes.interview import (
+    COACH_ACTIONS,
+    answer_evaluator,
+    coach,
+    final_report,
+    interviewer,
+    questions_loader,
+    questions_planner,
+    requirements_loader,
+    session_save,
+    smalltalk,
+)
 from hr_mas.nodes.reviewer import reviewer
 from hr_mas.nodes.router import router
 from hr_mas.nodes.vacancy_agent import vacancy_agent
 from hr_mas.nodes.vacancy_tools import vacancy_tools
 from hr_mas.runtime import AppRuntime
+from hr_mas.schemas import RouterType
 from hr_mas.state import AgentState
 
 
@@ -22,8 +35,19 @@ def should_continue(state: AgentState) -> str:
     вынужденный финальный проход без инструментов, после которого ответ
     обязательно уходит ревьюеру.
     """
-    last = state["messages"][-1]
-    if last.get("role") == "assistant" and last.get("tool_calls"):
+    messages = state.get("messages") or []
+    if not messages:
+        return "reviewer"
+    last = messages[-1]
+    if isinstance(last, dict):
+        role = last.get("role")
+        tool_calls = last.get("tool_calls")
+    else:
+        role = getattr(last, "type", None)
+        tool_calls = getattr(last, "tool_calls", None)
+    # add_messages хранит объекты LangChain (роль assistant — type="ai"),
+    # а в юнит-тестах в состоянии могут быть dict-сообщения.
+    if role in ("assistant", "ai") and tool_calls:
         if state.get("analityc_iterations", 0) < MAX_ANALITYC_ITERATIONS:
             return "tools"
         return "vacancy_agent"
@@ -51,6 +75,37 @@ def should_review_continue(state: AgentState) -> str:
             return "vacancy_agent"
         return END
     return END
+
+
+def route_by_intent(state: AgentState) -> str:
+    """Выбрать ветку после router по интенту запроса.
+
+    Уточнение сохраняем прежним: при ``need_clarification`` и
+    доступном HITL идём в ``hitl_feedback``. Запросы на собеседование
+    уходят сразу в загрузчик требований, smalltalk — в отдельную заглушку,
+    остальное
+    (аналитика вакансий и пока не реализованная помощь с резюме) — в
+    прежнюю ветку ``vacancy_agent``.
+    """
+    hitl_number = state.get("hitl_number", -1)
+    if hitl_number is None:
+        hitl_number = -1
+
+    if state.get("need_clarification") and hitl_number >= 0:
+        return "hitl_feedback"
+
+    query_type = state.get("query_type")
+    if query_type == RouterType.interview or query_type == RouterType.interview.value:
+        return "requirements_loader"
+    if query_type == RouterType.hitl or query_type == RouterType.hitl.value:
+        return "smalltalk"
+    return "vacancy_agent"
+
+
+def route_after_coach(state: AgentState) -> str:
+    """Выбрать действие ветки собеседования по решению коуча."""
+    action = state.get("coach_action")
+    return action if action in COACH_ACTIONS else "complete"
 
 
 def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
@@ -88,21 +143,50 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
     builder.add_node("vacancy_tools", vacancy_tools_node)
     builder.add_node("reviewer", reviewer_node)
 
+    # Ветка проведения мок-собеседования (пока узлы-заглушки).
+    builder.add_node("smalltalk", smalltalk)
+    builder.add_node("requirements_loader", requirements_loader)
+    builder.add_node("questions_loader", questions_loader)
+    builder.add_node("questions_planner", questions_planner)
+    builder.add_node("interviewer", interviewer)
+    builder.add_node("answer_evaluator", answer_evaluator)
+    builder.add_node("coach", coach)
+    builder.add_node("final_report", final_report)
+    builder.add_node("session_save", session_save)
+
     builder.add_edge(START, "router")
     builder.add_conditional_edges(
         "router",
-        lambda s: (
-            "hitl_feedback"
-            if s["need_clarification"] and s["hitl_number"] >= 0
-            else "vacancy_agent"
-        ),
+        route_by_intent,
         {
             "hitl_feedback": "hitl_feedback",
+            "requirements_loader": "requirements_loader",
             "vacancy_agent": "vacancy_agent",
+            "smalltalk": "smalltalk",
         },
     )
 
     builder.add_edge("hitl_feedback", "router")
+    builder.add_edge("smalltalk", END)
+
+    builder.add_edge("requirements_loader", "questions_loader")
+    builder.add_edge("questions_loader", "questions_planner")
+    builder.add_edge("questions_planner", "interviewer")
+    builder.add_edge("interviewer", "answer_evaluator")
+    builder.add_edge("answer_evaluator", "coach")
+    builder.add_conditional_edges(
+        "coach",
+        route_after_coach,
+        {
+            "follow_up": "interviewer",
+            "next": "interviewer",
+            "skip_topic": "interviewer",
+            "pause": "session_save",
+            "complete": "final_report",
+        },
+    )
+    builder.add_edge("final_report", "session_save")
+    builder.add_edge("session_save", END)
     builder.add_conditional_edges(
         "vacancy_agent",
         should_continue,

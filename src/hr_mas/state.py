@@ -1,6 +1,8 @@
 """Состояние графа и редьюсеры для накопления метрик."""
 
-from typing import Annotated, TypedDict
+from typing import Annotated, Any, TypedDict
+
+from langgraph.graph.message import add_messages
 
 from hr_mas.acl import FipaACLProtoMsg
 from hr_mas.schemas import RouterType
@@ -19,7 +21,9 @@ class AgentState(TypedDict):
     """Состояние HR-агента, разделяемое нодами графа."""
 
     user_input: str
-    messages: list[dict]
+    # История диалога (краткосрочная память). Ноды возвращают только новые
+    # сообщения, а add_messages дописывает их к уже накопленным.
+    messages: Annotated[list[Any], add_messages]
     need_clarification: bool
     clarification_question: str
     query_type: RouterType
@@ -45,3 +49,19 @@ class AgentState(TypedDict):
     force_final_answer: bool
     final_answer_forced: bool
     completion_status: str
+
+    # ── Ветка проведения мок-собеседования ────────────────────────────
+    requirements: dict
+    raw_questions: list[str]
+    ranked_questions: list[dict]
+    interview_plan: dict
+    current_question_idx: int
+    current_follow_up_idx: int
+    last_answer: str
+    last_evaluation: dict
+    interview_answers: list[str]
+    interview_status: str
+    final_report: dict
+    session_id: str
+    # Внутреннее решение коуча для условного перехода ветки.
+    coach_action: str

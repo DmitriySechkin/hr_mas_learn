@@ -23,8 +23,6 @@
 
 from typing import TypedDict
 
-from langchain_core.messages import AIMessage, HumanMessage
-
 REVIEW_PROTOCOL = "review"
 REVIEW_ONTOLOGY = "vacancies"
 REVIEW_LANGUAGE = "ru"
@@ -88,12 +86,13 @@ def build_acl_message(
 
 def to_agent_messages(
     history: list[FipaACLProtoMsg] | None, *, include_user: bool = True
-) -> list[AIMessage | HumanMessage]:
+) -> list[dict]:
     """Собрать общий контекст общения из истории ревью.
 
-    Каждое сообщение превращается в ``HumanMessage`` (пользователь) или
-    ``AIMessage`` (агенты) с текстом ``"<sender>: <content>"`` и ``name``
-    отправителя.
+    Каждое сообщение превращается в dict-сообщение OpenAI: пользователь —
+    ``{"role": "user", "content": ...}``, агенты —
+    ``{"role": "assistant", "content": ...}`` с текстом
+    ``"<sender>: <content>"``.
 
     Args:
         history: сообщения из ``acl_history_review``.
@@ -101,18 +100,19 @@ def to_agent_messages(
             Аналитику оно не нужно: запрос уже есть в ``messages``.
 
     Returns:
-        Список сообщений в порядке истории.
+        Список сообщений-словарей в порядке истории.
     """
-    messages: list[AIMessage | HumanMessage] = []
+    messages: list[dict] = []
     for message in history or []:
         sender = message["sender"]
         if not include_user and sender == USER_NAME:
             continue
-        message_class = HumanMessage if sender == USER_NAME else AIMessage
+        role = "user" if sender == USER_NAME else "assistant"
         messages.append(
-            message_class(
-                content=f"{sender}: {message['content']}", name=sender
-            )
+            {
+                "role": role,
+                "content": f"{sender}: {message['content']}",
+            }
         )
     return messages
 

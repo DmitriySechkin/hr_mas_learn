@@ -19,11 +19,6 @@ for _path in (ROOT_DIR / "src", ROOT_DIR):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
-from langchain_core.messages import (  # noqa: E402
-    AIMessage,
-    HumanMessage,
-    SystemMessage,
-)
 from langgraph.graph import END  # noqa: E402
 
 from hr_mas.acl import (  # noqa: E402
@@ -42,6 +37,7 @@ from hr_mas.graph import (  # noqa: E402
     should_review_continue,
 )
 from hr_mas.llm import LlmResponse  # noqa: E402
+from hr_mas.messages import to_openai_messages  # noqa: E402
 from hr_mas.nodes import reviewer as reviewer_module  # noqa: E402
 from hr_mas.prompts import vacancy_agent_prompt  # noqa: E402
 from hr_mas.state import (  # noqa: E402
@@ -110,17 +106,13 @@ def make_state() -> dict:
 
 
 def _content(message) -> str:
-    """Текст сообщения: dict из графа или langchain-объект."""
-    if isinstance(message, dict):
-        return message.get("content") or ""
-    return getattr(message, "content", "") or ""
+    """Текст сообщения из графа (dict или объект LangChain)."""
+    return to_openai_messages([message])[0].get("content") or ""
 
 
 def _role(message) -> str | None:
-    """Роль сообщения: dict из графа или langchain-объект."""
-    if isinstance(message, dict):
-        return message.get("role")
-    return getattr(message, "type", None)
+    """Роль сообщения из графа (dict или объект LangChain)."""
+    return to_openai_messages([message])[0].get("role")
 
 
 def approve() -> dict:
@@ -252,7 +244,7 @@ class ReviewFlowTest(unittest.TestCase):
         self.assertEqual(calls["reviewer"], 2)
 
     def test_reviewer_gets_whole_history_as_messages(self):
-        """Ревьюер видит всю историю: user — HumanMessage, агенты — AIMessage."""
+        """Ревьюер видит всю историю: user — dict с role=user, агенты — assistant."""
         _, _, reviewer_dialogs, _ = self._run(
             ["Ответ 1", "Ответ 2"], [revise(), approve()]
         )
@@ -260,13 +252,13 @@ class ReviewFlowTest(unittest.TestCase):
         self.assertEqual(len(reviewer_dialogs), 2)
 
         first = reviewer_dialogs[0]
-        self.assertIsInstance(first[0], SystemMessage)
+        self.assertEqual(first[0]["role"], "system")
         self.assertEqual(len(first), 3)  # system + user + vacancy_agent
         self.assertEqual(_content(first[1]), f"{USER_NAME}: {USER_INPUT}")
         self.assertEqual(_content(first[2]), f"{VACANCY_AGENT_NAME}: Ответ 1")
 
-        self.assertIsInstance(first[1], HumanMessage)
-        self.assertIsInstance(first[2], AIMessage)
+        self.assertEqual(first[1]["role"], "user")
+        self.assertEqual(first[2]["role"], "assistant")
 
         second = reviewer_dialogs[1]
         contents = [_content(message) for message in second]
@@ -510,7 +502,7 @@ class ReviewFlowTest(unittest.TestCase):
         # user-сообщение не дублируется в истории — оно уже в messages.
         self.assertFalse(any(text.startswith(f"{USER_NAME}: ") for text in contents))
         for message in second[3:]:
-            self.assertIsInstance(message, AIMessage)
+            self.assertEqual(message["role"], "assistant")
 
     def test_user_message_seeded_once(self):
         """Пользовательское сообщение кладётся в историю один раз."""
@@ -569,7 +561,7 @@ class ReviewFlowTest(unittest.TestCase):
         self.assertEqual(len(final["messages"]), 3)
         self.assertEqual(
             [_role(message) for message in final["messages"]],
-            ["human", "assistant", "assistant"],
+            ["user", "assistant", "assistant"],
         )
         self.assertEqual(_content(final["messages"][1]), "Ответ 1")
         self.assertEqual(_content(final["messages"][2]), "Ответ 2")
@@ -649,7 +641,7 @@ class ReviewRoutingTest(unittest.TestCase):
 
 
 class AclHelpersTest(unittest.TestCase):
-    """Формат сообщений, AIMessage-контекст и разбор вердикта."""
+    """Формат dict-сообщений, контекст ревью и разбор вердикта."""
 
     def test_fipa_acl_proto_msg_fields(self):
         self.assertEqual(set(get_type_hints(FipaACLProtoMsg)), MESSAGE_KEYS)
@@ -692,25 +684,30 @@ class AclHelpersTest(unittest.TestCase):
 
         full = to_agent_messages(history)
         self.assertEqual(
-            [message.content for message in full],
+            [message["content"] for message in full],
             [
                 f"{USER_NAME}: вопрос",
                 f"{VACANCY_AGENT_NAME}: ответ",
                 f"{REVIEWER_NAME}: Нужна доработка ответа.\nЗамечания:\n- мало данных",
             ],
         )
-        self.assertIsInstance(full[0], HumanMessage)
-        self.assertTrue(
-            all(isinstance(message, AIMessage) for message in full[1:])
-        )
         self.assertEqual(
-            [message.name for message in full],
-            [USER_NAME, VACANCY_AGENT_NAME, REVIEWER_NAME],
+            [message["role"] for message in full],
+            ["user", "assistant", "assistant"],
+        )
+        self.assertTrue(
+            all(set(message) == {"role", "content"} for message in full)
         )
 
         without_user = to_agent_messages(history, include_user=False)
         self.assertEqual(len(without_user), 2)
-        self.assertEqual(without_user[0].content, f"{VACANCY_AGENT_NAME}: ответ")
+        self.assertEqual(
+            without_user[0],
+            {
+                "role": "assistant",
+                "content": f"{VACANCY_AGENT_NAME}: ответ",
+            },
+        )
 
         self.assertEqual(to_agent_messages([]), [])
 

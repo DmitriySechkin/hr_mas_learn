@@ -1,9 +1,10 @@
 """Нода reviewer: проверка ответа аналитика по протоколу FIPA-ACL ``review``.
 
 Ревьюер получает всю историю общения (``user`` → ``vacancy_agent`` →
-``reviewer`` → …) в виде ``HumanMessage`` (пользователь) и ``AIMessage``
-(агенты) и проверяет последний ответ аналитика. Обмен агентов идёт только
-через ``acl_history_review`` (основной ``acl_history`` не используется), а
+``reviewer`` → …) в виде dict-сообщений (пользователь — ``role="user"``,
+агенты — ``role="assistant"``) и проверяет последний ответ аналитика. Обмен
+агентов идёт только через ``acl_history_review`` (основной ``acl_history`` не
+используется), а
 исходные результаты инструментов из ``messages`` добавляются в system-промпт
 как блок «Исходные данные инструментов» для сверки чисел и выводов. Никаких
 проверок по регулярным выражениям: решение о полноте, технических деталях и
@@ -11,8 +12,6 @@
 """
 
 import logging
-
-from langchain_core.messages import SystemMessage
 
 from hr_mas.acl import (
     REVIEWER_NAME,
@@ -24,6 +23,7 @@ from hr_mas.acl import (
 from hr_mas.config import DEFAULT_MODEL
 from hr_mas.evidence import build_evidence
 from hr_mas.llm import LlmResponse, llm_call
+from hr_mas.messages import to_openai_messages
 from hr_mas.prompts import reviewer_prompt
 from hr_mas.schemas import ReviewFormat
 from hr_mas.state import (
@@ -39,8 +39,8 @@ def reviewer(state: AgentState) -> dict:
     """Проверить последний ответ аналитика и ответить agree/refuse.
 
     Контекст собирается из всех сообщений ``acl_history_review`` (включая
-    запрос пользователя): пользовательское сообщение идёт как
-    ``HumanMessage``, ответы агентов — как ``AIMessage`` (вид
+    запрос пользователя): пользовательское сообщение идёт с
+    ``role="user"``, ответы агентов — с ``role="assistant"`` (вид
     ``«sender: content»``).
 
     Args:
@@ -56,9 +56,9 @@ def reviewer(state: AgentState) -> dict:
     # Ревьюер сверяет числа и выводы аналитика с первичными результатами
     # инструментов. Блок добавляется в system-сообщение, не меняя протокол
     # acl_history_review: сообщения FIPA-ACL остаются только в истории ревью.
-    evidence = build_evidence(state.get("messages") or [])
+    evidence = build_evidence(to_openai_messages(state.get("messages")))
     dialog = [
-        SystemMessage(content=f"{reviewer_prompt}\n\n{evidence}"),
+        {"role": "system", "content": f"{reviewer_prompt}\n\n{evidence}"},
         *to_agent_messages(history),
     ]
 

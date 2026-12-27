@@ -141,10 +141,11 @@ uv run python -m mcp_server.server
 - `vacancy_agent` даёт финальный ответ (без `tool_calls`) и отправляет
   reviewer-у `request` с полным текстом ответа; первым сообщением в истории
   лежит запрос пользователя (`inform`).
-- `reviewer` получает **всю** историю общения (`HumanMessage` для пользователя,
-  `AIMessage` для агентов, текст `«sender: content»`) и проверяет последний
-  ответ аналитика. В system-сообщение дополнительно добавляется блок
-  «Исходные данные инструментов»: id вакансий и размер выборки из
+- `reviewer` получает **всю** историю общения (dict-сообщения: `role="user"`
+  для пользователя, `role="assistant"` для агентов, текст
+  `«sender: content»`) и проверяет последний ответ аналитика. В
+  system-сообщение дополнительно добавляется блок «Исходные данные
+  инструментов»: id вакансий и размер выборки из
   `search_vacancies`, а также расчёты агрегаторов (`sample_size`, медиана,
   min/max, разбивки по опыту). По нему ревьюер сверяет числа и выводы
   аналитика, в том числе медиану зарплаты. Решение о полноте, технических
@@ -177,11 +178,25 @@ class FipaACLProtoMsg(TypedDict):
     content: str       # текст запроса/ответа либо вердикт с замечаниями
 ```
 
+История диалога хранится в `AgentState.messages` через редьюсер
+`add_messages`: ноды возвращают только новые сообщения, а LangGraph
+дописывает их к накопленной истории (она же краткосрочная память в пределах
+запуска). Перед вызовом LLM объекты LangChain преобразуются в список
+dict-сообщений OpenAI:
+
+```python
+[
+    {"role": "system", "content": "..."},
+    {"role": "user", "content": "..."},
+    {"role": "assistant", "content": "..."},
+]
+```
+
 Итоговый диалог ревьюера:
-`SystemMessage(reviewer_prompt + блок «Исходные данные инструментов»)` +
-`HumanMessage("user: …")`, `AIMessage("vacancy_agent: …")`, …
+`{"role": "system", "content": reviewer_prompt + блок «Исходные данные инструментов»}` +
+`{"role": "user", "content": "user: …"}`, `{"role": "assistant", "content": "vacancy_agent: …"}`, …
 Итоговый диалог аналитика:
-`SystemMessage(vacancy_agent_prompt [+ инструкция на ревизию])` + `messages` + история ревью без `user`.
+`{"role": "system", "content": vacancy_agent_prompt [+ инструкция на ревизию]}` + `messages` + история ревью без `user`.
 
 ### Схема графа
 
@@ -413,7 +428,7 @@ summary     = pd.read_csv(run_dir / "metrics_summary.csv")
 | Логирование | стандартный **logging** | INFO/ERROR в stderr, настройка в точке входа |
 | Тесты | **unittest** | офлайн-проверки ревью и переходов графа |
 | Ноутбуки | **ipykernel** / Jupyter | `notebooks/demo.ipynb` |
-| Хранилище памяти | состояние LangGraph **в памяти процесса** (`AgentState.messages`, `acl_history_review`) | краткосрочная память в пределах одного запуска; внешней БД/векторного хранилища нет |
+| Хранилище памяти | состояние LangGraph **в памяти процесса** (`AgentState.messages` с редьюсером `add_messages`, `acl_history_review`) | краткосрочная память в пределах одного запуска; внешней БД/векторного хранилища нет |
 
 ## Логирование
 

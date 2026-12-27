@@ -3,6 +3,7 @@
 import json
 import logging
 
+from hr_mas.messages import to_openai_messages
 from hr_mas.state import AgentState
 
 logger = logging.getLogger(__name__)
@@ -27,7 +28,7 @@ def _content_to_str(result) -> str:
 
 async def vacancy_tools(state: AgentState, mcp_client) -> dict:
     """Выполняет tool_calls из последнего assistant-сообщения."""
-    last_msg = state["messages"][-1]
+    last_msg = to_openai_messages(state.get("messages"))[-1]
     tool_calls = last_msg.get("tool_calls") or []
     new_messages: list[dict] = []
     tool_trace: list[str] = []
@@ -60,10 +61,10 @@ async def vacancy_tools(state: AgentState, mcp_client) -> dict:
             }
         )
 
-    tool_trace_new = state.get("tool_trace", [])
+    tool_trace_new = list(state.get("tool_trace") or [])
     tool_trace_new.extend(tool_trace)
 
     return {
-        "messages": state["messages"] + new_messages,
+        "messages": new_messages,
         "tool_trace": tool_trace_new,
     }

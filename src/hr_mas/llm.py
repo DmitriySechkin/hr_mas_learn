@@ -3,7 +3,6 @@
 import time
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
 from openai import OpenAI
 from pydantic import BaseModel
 
@@ -52,7 +51,8 @@ def llm_call(
 
     Args:
         input: строка запроса (оборачивается в системный + пользовательский
-            диалог) либо готовый список сообщений.
+            диалог) либо готовый список сообщений-словарей в формате OpenAI
+            (``{"role": "user", "content": "..."}``).
         structure: Pydantic-модель для structured output (``parse``-режим).
         model: имя модели.
         temperature: температура сэмплирования.
@@ -66,8 +66,8 @@ def llm_call(
 
     if isinstance(input, str):
         dialog = [
-            SystemMessage(content="Ты полезный помощник"),
-            HumanMessage(content=input),
+            {"role": "system", "content": "Ты полезный помощник"},
+            {"role": "user", "content": input},
         ]
     else:
         dialog = input
