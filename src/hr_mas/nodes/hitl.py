@@ -13,7 +13,8 @@ def hitl_feedback(state: AgentState) -> dict:
     question = state.get("clarification_question") or "Уточните запрос:"
 
     logger.info("\n%s", question)
-    clarification = input("> ")
+    # Вопрос передаётся в prompt input(), чтобы его было видно в форме ввода.
+    clarification = input(f"{question}\n> ")
 
     return {
         "messages": [

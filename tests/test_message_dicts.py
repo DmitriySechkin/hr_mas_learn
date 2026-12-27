@@ -114,6 +114,10 @@ class NodeMessageFormatTest(unittest.TestCase):
 
         result = hitl_feedback(state)
 
+        # Уточняющий вопрос передаётся в prompt input(), чтобы его было видно
+        # в форме ввода, а не только в логе.
+        _input.assert_called_once_with("Какой город?\n> ")
+
         # Нода возвращает только новые сообщения: add_messages дописывает их
         # к уже накопленной истории в состоянии.
         self.assertEqual(
