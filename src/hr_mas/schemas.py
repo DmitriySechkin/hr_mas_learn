@@ -124,11 +124,20 @@ class Question(BaseModel):
 class AnswerEvaluation(BaseModel):
     """Оценка ответа кандидата."""
 
-    score: int = Field(ge=1, le=5)
-    strengths: list[str]
-    gaps: list[str]
-    recommendation: str
-    reference_criteria: list[str] = []
+    score: int = Field(
+        ge=0,
+        le=5,
+        description="Оценка ответа по шкале от 0 до 5.",
+    )
+    confidence: Literal["high", "medium", "low"] = "low"
+    is_dont_know: bool = False
+    is_off_topic: bool = False
+    needs_follow_up: bool = False
+    needs_hint: bool = False
+    follow_up_question: str = ""
+    strengths: list[str] = []
+    gaps: list[str] = []
+    reasoning: str = ""
 
 
 class ReviewFormat(BaseModel):

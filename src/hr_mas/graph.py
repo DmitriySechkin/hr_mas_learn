@@ -12,6 +12,8 @@ from hr_mas.limits import (
 from hr_mas.nodes.hitl import hitl_feedback
 from hr_mas.nodes.interview import (
     COACH_ACTIONS,
+    INTERVIEW_STATUS_COMPLETED,
+    INTERVIEW_STATUS_USER_EXIT,
     answer_evaluator,
     coach,
     final_report,
@@ -128,6 +130,16 @@ def route_after_requirements_agent(state: AgentState) -> str:
     return "finalize"
 
 
+def route_after_interviewer(state: AgentState) -> str:
+    """Пропустить оценщика, если интервью уже завершено интервьюером."""
+    if state.get("interview_status") in (
+        INTERVIEW_STATUS_COMPLETED,
+        INTERVIEW_STATUS_USER_EXIT,
+    ):
+        return "complete"
+    return "evaluate"
+
+
 def route_after_coach(state: AgentState) -> str:
     """Выбрать действие ветки собеседования по решению коуча."""
     action = state.get("coach_action")
@@ -219,7 +231,14 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
 
     builder.add_edge("questions_loader", "questions_planner")
     builder.add_edge("questions_planner", "interviewer")
-    builder.add_edge("interviewer", "answer_evaluator")
+    builder.add_conditional_edges(
+        "interviewer",
+        route_after_interviewer,
+        {
+            "evaluate": "answer_evaluator",
+            "complete": "final_report",
+        },
+    )
     builder.add_edge("answer_evaluator", "coach")
     builder.add_conditional_edges(
         "coach",
@@ -227,7 +246,6 @@ def build_graph(runtime: AppRuntime) -> CompiledStateGraph:
         {
             "follow_up": "interviewer",
             "next": "interviewer",
-            "skip_topic": "interviewer",
             "pause": "session_save",
             "complete": "final_report",
         },

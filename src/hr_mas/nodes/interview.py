@@ -1,28 +1,57 @@
 """Узлы ветки проведения мок-собеседования.
 
-``questions_loader`` находит материалы через Tavily, отбирает 5 наиболее
-релевантных результатов с помощью LLM и извлекает их детальный контент.
-Остальные узлы пока остаются заглушками: печатают человекочитаемые
-сообщения, читают ответы пользователя там, где это нужно, и заполняют
-соответствующие поля ``AgentState`` данными-заглушками.
+``questions_loader`` находит материалы через Tavily и извлекает контент,
+``questions_planner`` формирует пул вопросов по темам, ``interviewer``
+задаёт вопросы через HITL, ``answer_evaluator`` оценивает ответы, а
+``coach`` выбирает follow-up, следующий вопрос или завершение.
+``final_report``, ``session_save`` и ``smalltalk`` пока остаются заглушками.
 """
 
 import json
 import logging
+import re
 import uuid
 
 from hr_mas.config import DEFAULT_MODEL
 from hr_mas.llm import LlmResponse, llm_call
 from hr_mas.prompts import (
+    answer_evaluator_prompt,
     questions_loader_select_prompt,
     questions_planner_prompt,
 )
-from hr_mas.schemas import QuestionSelection, QuestionsPlan, QuestionTopic
+from hr_mas.schemas import (
+    AnswerEvaluation,
+    QuestionSelection,
+    QuestionsPlan,
+    QuestionTopic,
+)
 from hr_mas.state import AgentState
 
 logger = logging.getLogger(__name__)
 
 INTERVIEW_STATUS_ACTIVE = "active"
+INTERVIEW_STATUS_USER_EXIT = "user_exit"
+INTERVIEW_STATUS_COMPLETED = "completed"
+
+EXIT_KEYWORDS = {
+    "выход",
+    "стоп",
+    "exit",
+    "quit",
+    "q",
+    "пока",
+    "завершить",
+    "конец",
+    "отмена",
+    "cancel",
+}
+DONT_KNOW_ANSWERS = {
+    "не знаю",
+    "не знаю совсем",
+    "хз",
+    "без понятия",
+    "понятия не имею",
+}
 
 DEFAULT_QUESTION = "Что такое GIL?"
 DEFAULT_RAW_QUESTIONS = [
@@ -41,7 +70,7 @@ LLM_KNOWLEDGE_NOTE = (
     "без актуальных обновлений."
 )
 
-COACH_ACTIONS = ("follow_up", "next", "skip_topic", "pause", "complete")
+COACH_ACTIONS = ("follow_up", "next", "pause", "complete")
 
 
 def _read_input(default: str) -> str:
@@ -55,13 +84,14 @@ def _read_input(default: str) -> str:
 
 
 def _base_update(state: AgentState, content: str, **updates) -> dict:
-    """Добавить assistant-сообщение и вернуть общий для ветки статус."""
+    """Добавить assistant-сообщение и сохранить статус интервью."""
     new_messages = (
         [{"role": "assistant", "content": content}] if content else []
     )
+    status = state.get("interview_status") or INTERVIEW_STATUS_ACTIVE
     return {
         "messages": new_messages,
-        "interview_status": INTERVIEW_STATUS_ACTIVE,
+        "interview_status": status,
         **updates,
     }
 
@@ -118,6 +148,48 @@ def _ranked_questions(state: AgentState) -> list[dict]:
         }
         for question in raw
     ]
+
+
+def _plan_questions(state: AgentState) -> list[dict]:
+    """Вернуть плоский план вопросов с question_id и темой."""
+    plan = state.get("interview_plan") or {}
+    plan_questions = plan.get("questions") if isinstance(plan, dict) else []
+    result = []
+    for index, raw in enumerate(plan_questions or [], start=1):
+        if isinstance(raw, dict):
+            text = str(raw.get("text") or "").strip()
+            topic = str(raw.get("topic") or "").strip()
+            question_id = str(
+                raw.get("question_id") or f"q{index}"
+            ).strip()
+        else:
+            text = str(raw or "").strip()
+            topic = ""
+            question_id = f"q{index}"
+        if text:
+            result.append(
+                {
+                    "question_id": question_id,
+                    "text": text,
+                    "topic": topic,
+                }
+            )
+    if result:
+        return result
+
+    fallback = []
+    for index, raw in enumerate(_ranked_questions(state), start=1):
+        text = str(raw.get("text") or "").strip()
+        if not text:
+            continue
+        fallback.append(
+            {
+                "question_id": str(raw.get("question_id") or f"q{index}"),
+                "text": text,
+                "topic": str(raw.get("topic") or ""),
+            }
+        )
+    return fallback
 
 
 def _mcp_content_to_str(result) -> str:
@@ -508,13 +580,22 @@ def _planner_plan(
     freshness_note: str,
 ) -> dict:
     """Собрать метаданные плана для состояния."""
+    questions = []
+    for group in topics_out:
+        for question in group["questions"]:
+            questions.append(
+                {
+                    "question_id": f"q{len(questions) + 1}",
+                    "text": question["text"],
+                    "topic": group["topic"],
+                }
+            )
     return {
         "role": role,
         "level": level,
         "topics": [group["topic"] for group in topics_out],
-        "total_questions": sum(
-            len(group["questions"]) for group in topics_out
-        ),
+        "questions": questions,
+        "total_questions": len(questions),
         "questions_source": source,
         "freshness_note": freshness_note,
     }
@@ -633,82 +714,271 @@ def questions_planner(state: AgentState) -> dict:
     )
 
 
-def interviewer(state: AgentState) -> dict:
-    """Заглушка интервьюера: задать текущий вопрос и сохранить ответ."""
-    logger.info("Вызвана нода: interviewer")
-    questions = _ranked_questions(state)
-    question_idx = int(state.get("current_question_idx") or 0)
-    follow_up_idx = int(state.get("current_follow_up_idx") or 0)
+def _is_exit_command(answer: str) -> bool:
+    """Проверить, является ли ответ командой выхода."""
+    normalized = str(answer or "").strip().casefold().strip(".!?…")
+    return normalized in EXIT_KEYWORDS
 
-    if 0 <= question_idx < len(questions):
-        question = str(questions[question_idx].get("text") or DEFAULT_QUESTION)
-    else:
-        question = DEFAULT_QUESTION
 
-    if follow_up_idx:
-        question = f"Уточнение по вопросу: {question}"
-
-    print(f"[interviewer] {question}")
-    answer = _read_input("Заглушка ответа")
-
-    answers = list(state.get("interview_answers") or [])
-    answers.append(answer)
-
-    return _with_user_message(
-        state,
-        question,
-        answer,
-        last_answer=answer,
-        interview_answers=answers,
+def _normalize_answer_text(answer: str) -> str:
+    """Привести ответ к виду для проверки явного «не знаю»."""
+    return " ".join(
+        re.sub(r"[^\w\s]", " ", str(answer or "").casefold()).split()
     )
 
 
-def answer_evaluator(state: AgentState) -> dict:
-    """Заглушка оценки ответа кандидата."""
-    logger.info("Вызвана нода: answer_evaluator")
-    last_evaluation = {
-        "score": 3,
-        "strengths": ["Ответ по существу"],
-        "gaps": ["Не хватает деталей"],
-        "recommendation": "complete",
-        "reference_criteria": ["Определение GIL", "Влияние на многопоточность"],
+def _is_explicit_dont_know(answer: str) -> bool:
+    """Распознать явное «не знаю»."""
+    return _normalize_answer_text(answer) in DONT_KNOW_ANSWERS
+
+
+def _normalize_answer_evaluation(
+    evaluation,
+    answer: str,
+    follow_up_idx: int,
+) -> dict:
+    """Применить к оценке правила по «не знаю» и follow-up."""
+    if isinstance(evaluation, AnswerEvaluation):
+        evaluation = evaluation.model_dump()
+    if not isinstance(evaluation, dict):
+        evaluation = {}
+
+    evaluation = dict(evaluation)
+    defaults = {
+        "score": 0,
+        "confidence": "low",
+        "is_dont_know": False,
+        "is_off_topic": False,
+        "needs_follow_up": False,
+        "needs_hint": False,
+        "follow_up_question": "",
+        "strengths": [],
+        "gaps": [],
+        "reasoning": "",
     }
-    print(f"[answer_evaluator] оценка: {last_evaluation}")
+    for key, value in defaults.items():
+        evaluation.setdefault(key, value)
+
+    if _is_explicit_dont_know(answer):
+        evaluation["is_dont_know"] = True
+
+    if evaluation.get("is_dont_know"):
+        evaluation["confidence"] = "low"
+        evaluation["needs_follow_up"] = False
+
+    if (
+        int(evaluation.get("score") or 0) >= 4
+        and evaluation.get("confidence") == "high"
+    ):
+        evaluation["needs_follow_up"] = False
+
+    if follow_up_idx >= 2:
+        evaluation["needs_follow_up"] = False
+
+    if evaluation.get("needs_follow_up") and not str(
+        evaluation.get("follow_up_question") or ""
+    ).strip():
+        evaluation["needs_follow_up"] = False
+
+    if not evaluation.get("needs_follow_up"):
+        evaluation["follow_up_question"] = ""
+
+    return evaluation
+
+
+def _build_evaluation_user_content(
+    role: str,
+    level: str,
+    skills: list[str],
+    topic: str,
+    follow_up_idx: int,
+    question: str,
+    answer: str,
+) -> str:
+    """Сформировать пользовательский промпт для оценки ответа."""
+    return "\n".join(
+        [
+            f"Роль: {role or 'не указана'}",
+            f"Уровень: {level or 'не указан'}",
+            f"Навыки: {', '.join(skills) or 'не указаны'}",
+            f"Тема: {topic or 'не указана'}",
+            f"Номер follow-up: {follow_up_idx}",
+            f"Вопрос: {question or 'не указан'}",
+            "",
+            "Ответ кандидата:",
+            answer or "",
+        ]
+    )
+
+
+def interviewer(state: AgentState) -> dict:
+    """HITL-нода: задать вопрос, прочитать ответ и проверить выход."""
+    logger.info("Вызвана нода: interviewer")
+    questions = _plan_questions(state)
+    question_idx = int(state.get("current_question_idx") or 0)
+    follow_up_idx = int(state.get("current_follow_up_idx") or 0)
+
+    if question_idx < 0:
+        question_idx = 0
+    if question_idx >= len(questions):
+        logger.info("interviewer: вопросы в плане закончились")
+        return {
+            "messages": [],
+            "interview_status": INTERVIEW_STATUS_COMPLETED,
+            "coach_action": "complete",
+        }
+
+    main_question = questions[question_idx]
+    is_follow_up = follow_up_idx > 0
+    if is_follow_up:
+        evaluation = state.get("last_evaluation") or {}
+        question = str(evaluation.get("follow_up_question") or "").strip()
+        if not question:
+            question = main_question["text"]
+        question_id = (
+            f"{main_question['question_id']}_f{follow_up_idx}"
+        )
+    else:
+        question = main_question["text"]
+        question_id = main_question["question_id"]
+
+    topic = str(main_question.get("topic") or "")
+    logger.info(
+        "interviewer: вопрос=%s follow_up=%s", question_id, is_follow_up
+    )
+    print(f"[interviewer] {question}")
+    answer = _read_input("Заглушка ответа")
+
+    updates = {
+        "last_question": question,
+        "last_question_id": question_id,
+        "last_question_topic": topic,
+        "last_is_follow_up": is_follow_up,
+        "last_answer": answer,
+    }
+    if _is_exit_command(answer):
+        logger.info("interviewer: пользователь завершил интервью")
+        return _with_user_message(
+            state,
+            question,
+            answer,
+            interview_status=INTERVIEW_STATUS_USER_EXIT,
+            coach_action="complete",
+            **updates,
+        )
+
+    return _with_user_message(state, question, answer, **updates)
+
+
+def answer_evaluator(state: AgentState) -> dict:
+    """LLM-нода: оценить ответ кандидата и сохранить историю."""
+    logger.info("Вызвана нода: answer_evaluator")
+    role, level, skills, _ = _requirements_for_questions(state)
+    question = str(state.get("last_question") or "")
+    answer = str(state.get("last_answer") or "")
+    topic = str(state.get("last_question_topic") or "")
+    follow_up_idx = int(state.get("current_follow_up_idx") or 0)
+
+    dialog = [
+        {"role": "system", "content": answer_evaluator_prompt},
+        {
+            "role": "user",
+            "content": _build_evaluation_user_content(
+                role,
+                level,
+                skills,
+                topic,
+                follow_up_idx,
+                question,
+                answer,
+            ),
+        },
+    ]
+    model = state.get("models", {}).get("answer_evaluator", DEFAULT_MODEL)
+    llm_result: LlmResponse = llm_call(
+        dialog, structure=AnswerEvaluation, model=model
+    )
+    evaluation = _normalize_answer_evaluation(
+        llm_result.response, answer, follow_up_idx
+    )
+
+    record = {
+        "question_id": str(state.get("last_question_id") or ""),
+        "question": question,
+        "answer": answer,
+        "is_follow_up": bool(state.get("last_is_follow_up")),
+        "topic": topic,
+        "follow_up_idx": follow_up_idx,
+        "evaluation": evaluation,
+    }
+    answers = list(state.get("interview_answers") or [])
+    answers.append(record)
+    logger.info(
+        "answer_evaluator: score=%s confidence=%s needs_follow_up=%s",
+        evaluation.get("score"),
+        evaluation.get("confidence"),
+        evaluation.get("needs_follow_up"),
+    )
     return _base_update(
         state,
-        f"[stub] last_evaluation: {last_evaluation}",
-        last_evaluation=last_evaluation,
+        "",
+        last_evaluation=evaluation,
+        interview_answers=answers,
+        input_tokens=llm_result.input_tokens,
+        output_tokens=llm_result.output_tokens,
+        price=llm_result.price,
+        llm_elapsed_time=llm_result.elapsed_ms,
     )
 
 
 def coach(state: AgentState) -> dict:
-    """Заглушка коуча: выбрать следующее действие ветки."""
+    """Логическая нода: выбрать follow-up, следующий вопрос или завершение."""
     logger.info("Вызвана нода: coach")
-    evaluation = state.get("last_evaluation") or {}
-    recommendation = str(evaluation.get("recommendation") or "").strip().lower()
-    action = recommendation if recommendation in COACH_ACTIONS else "next"
-
-    questions = _ranked_questions(state)
-    question_idx = int(state.get("current_question_idx") or 0)
-
-    # Если вопросов больше нет, «next» и «skip_topic» завершают собеседование.
-    if action in ("next", "skip_topic") and question_idx + 1 >= len(questions):
-        action = "complete"
-
-    updates: dict = {"coach_action": action}
-    if action == "next":
-        updates["current_question_idx"] = question_idx + 1
-        updates["current_follow_up_idx"] = 0
-    elif action == "skip_topic":
-        updates["current_question_idx"] = question_idx + 1
-        updates["current_follow_up_idx"] = 0
-    elif action == "follow_up":
-        updates["current_follow_up_idx"] = (
-            int(state.get("current_follow_up_idx") or 0) + 1
+    status = state.get("interview_status") or INTERVIEW_STATUS_ACTIVE
+    if status in (INTERVIEW_STATUS_USER_EXIT, INTERVIEW_STATUS_COMPLETED):
+        return _base_update(
+            state,
+            "",
+            coach_action="complete",
+            interview_status=status,
         )
 
-    print(f"[coach] действие: {action}")
-    return _base_update(state, f"[stub] coach: {action}", **updates)
+    questions = _plan_questions(state)
+    question_idx = int(state.get("current_question_idx") or 0)
+    follow_up_idx = int(state.get("current_follow_up_idx") or 0)
+    evaluation = state.get("last_evaluation") or {}
+    needs_follow_up = bool(evaluation.get("needs_follow_up"))
+
+    if needs_follow_up and follow_up_idx < 2:
+        logger.info("coach: follow_up на вопрос %s", question_idx)
+        return _base_update(
+            state,
+            "",
+            coach_action="follow_up",
+            current_question_idx=question_idx,
+            current_follow_up_idx=follow_up_idx + 1,
+        )
+
+    next_idx = question_idx + 1
+    if next_idx >= len(questions):
+        logger.info("coach: вопросы закончились")
+        return _base_update(
+            state,
+            "",
+            coach_action="complete",
+            current_question_idx=len(questions),
+            current_follow_up_idx=0,
+            interview_status=INTERVIEW_STATUS_COMPLETED,
+        )
+
+    logger.info("coach: next -> вопрос %s", next_idx)
+    return _base_update(
+        state,
+        "",
+        coach_action="next",
+        current_question_idx=next_idx,
+        current_follow_up_idx=0,
+    )
 
 
 def final_report(state: AgentState) -> dict:

@@ -62,9 +62,14 @@ class AgentState(TypedDict):
     interview_plan: dict
     current_question_idx: int
     current_follow_up_idx: int
+    last_question: str
+    last_question_id: str
+    last_question_topic: str
+    last_is_follow_up: bool
     last_answer: str
     last_evaluation: dict
-    interview_answers: list[str]
+    # История ответов: словари с вопросом, ответом, флагом follow-up и оценкой.
+    interview_answers: list[dict]
     interview_status: str
     final_report: dict
     session_id: str

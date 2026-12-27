@@ -126,6 +126,43 @@ class QuestionsPlannerTests(unittest.TestCase):
                 "role": "Python-разработчик",
                 "level": "middle",
                 "topics": ["Python core", "Базы данных"],
+                "questions": [
+                    {
+                        "question_id": "q1",
+                        "text": "Что такое GIL?",
+                        "topic": "Python core",
+                    },
+                    {
+                        "question_id": "q2",
+                        "text": "Чем list отличается от tuple?",
+                        "topic": "Python core",
+                    },
+                    {
+                        "question_id": "q3",
+                        "text": "Как работает декоратор?",
+                        "topic": "Python core",
+                    },
+                    {
+                        "question_id": "q4",
+                        "text": "Что такое генератор?",
+                        "topic": "Python core",
+                    },
+                    {
+                        "question_id": "q5",
+                        "text": "Чем INNER JOIN отличается от LEFT JOIN?",
+                        "topic": "Базы данных",
+                    },
+                    {
+                        "question_id": "q6",
+                        "text": "Что такое индекс?",
+                        "topic": "Базы данных",
+                    },
+                    {
+                        "question_id": "q7",
+                        "text": "Как работает транзакция?",
+                        "topic": "Базы данных",
+                    },
+                ],
                 "total_questions": 7,
                 "questions_source": "web",
                 "freshness_note": "",
